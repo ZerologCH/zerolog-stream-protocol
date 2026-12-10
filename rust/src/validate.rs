@@ -415,9 +415,18 @@ pub fn decode_envelope_str(raw: &str, limits: ProtocolLimits) -> Result<Envelope
     Ok(env)
 }
 
+pub const MAX_SAFE_JSON_INT: u64 = 9_007_199_254_740_991;
+
 pub fn validate_envelope(env: &Envelope, limits: ProtocolLimits) -> Result<(), ProtocolError> {
     if env.v != PROTOCOL_VERSION_V1 {
         return Err(ProtocolError::UnsupportedVersion(env.v));
+    }
+    if let Some(ts) = env.ts_ms {
+        if ts > MAX_SAFE_JSON_INT {
+            return Err(ProtocolError::MalformedJson(
+                "ts_ms exceeds JS safe integer 2^53-1".into(),
+            ));
+        }
     }
     if !is_valid_opaque_id(&env.stream_id) {
         return Err(ProtocolError::InvalidIdentifier("stream_id"));
@@ -564,10 +573,26 @@ fn validate_payload(
             if p.message.len() > 2048 {
                 return Err(err("error message exceeds 2048 bytes".into()));
             }
+            if let Some(ms) = p.retry_after_ms {
+                if ms > MAX_SAFE_JSON_INT {
+                    return Err(err("retry_after_ms exceeds safe integer 2^53-1".into()));
+                }
+            }
         }
         "usage.update" => {
-            let _p: UsagePayload =
+            let p: UsagePayload =
                 serde_json::from_value(payload.clone()).map_err(|e| err(e.to_string()))?;
+            for (field, val) in [
+                ("input_tokens", p.input_tokens),
+                ("output_tokens", p.output_tokens),
+                ("cached_input_tokens", p.cached_input_tokens),
+                ("cache_creation_tokens", p.cache_creation_tokens),
+                ("reasoning_tokens", p.reasoning_tokens),
+            ] {
+                if val > MAX_SAFE_JSON_INT {
+                    return Err(err(format!("{field} exceeds safe integer 2^53-1")));
+                }
+            }
         }
         "terminal.delta" => {
             let p: TerminalDeltaPayload =
@@ -604,6 +629,9 @@ fn validate_payload(
             }
             if !is_valid_sha256_hex(&p.sha256) {
                 return Err(err("invalid sha256 hex".into()));
+            }
+            if p.size_bytes > MAX_SAFE_JSON_INT || p.expires_at_ms > MAX_SAFE_JSON_INT {
+                return Err(err("media.ref integer field exceeds safe integer 2^53-1".into()));
             }
             if let Some(u) = &p.url {
                 if u.len() > 2048 {
@@ -807,6 +835,9 @@ fn validate_payload(
             if !is_valid_opaque_id(&p.challenge_id) {
                 return Err(ProtocolError::InvalidIdentifier("payload.challenge_id"));
             }
+            if p.expires_at_ms > MAX_SAFE_JSON_INT {
+                return Err(err("auth.challenge expires_at_ms exceeds safe integer 2^53-1".into()));
+            }
             if !matches!(p.reason.as_str(), "expiring_soon" | "reverify") {
                 return Err(err("invalid auth.challenge reason".into()));
             }
@@ -829,8 +860,11 @@ fn validate_payload(
             }
         }
         "auth.ack" => {
-            let _p: AuthAckPayload =
+            let p: AuthAckPayload =
                 serde_json::from_value(payload.clone()).map_err(|e| err(e.to_string()))?;
+            if p.expires_at_ms > MAX_SAFE_JSON_INT {
+                return Err(err("auth.ack expires_at_ms exceeds safe integer 2^53-1".into()));
+            }
         }
         "resume.request" => {
             let p: ResumeRequestPayload =

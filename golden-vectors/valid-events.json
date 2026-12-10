@@ -439,7 +439,51 @@
         "seq": "12",
         "type": "x_ext.telemetry_hint",
         "payload": {
-          "custom_field": "ignored_safely"
+          "custom_field": "ignored_safely",
+          "rows": 1.5
+        }
+      }
+    },
+    {
+      "name": "state_snapshot_freeform_float_and_int_keys",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "13",
+        "type": "state.snapshot",
+        "payload": {
+          "snapshot_seq": "13",
+          "state": {
+            "rows": 1.5,
+            "v": 2.5,
+            "cols": 1000,
+            "ts_ms": 9007199254740991
+          }
+        }
+      }
+    },
+    {
+      "name": "state_patch_freeform_value_float",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "14",
+        "type": "state.patch",
+        "payload": {
+          "base_seq": "13",
+          "ops": [
+            {
+              "op": "replace",
+              "path": "/metrics",
+              "value": {
+                "size_bytes": 1.25
+              }
+            }
+          ]
         }
       }
     }

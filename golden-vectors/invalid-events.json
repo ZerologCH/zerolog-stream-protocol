@@ -156,6 +156,36 @@
       "name": "non_finite_number_overflow_rejected",
       "expected_error": "malformed_json",
       "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"state.snapshot\",\"payload\":{\"format\":\"json\",\"state\":{\"x\":1e999}}}"
+    },
+    {
+      "name": "negative_zero_version_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":-0,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "negative_zero_ts_ms_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"ts_ms\":-0,\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "unsafe_int_ts_ms_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"ts_ms\":9007199254740993,\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "float_usage_input_tokens_rejected",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"usage.update\",\"payload\":{\"kind\":\"final\",\"input_tokens\":1.0,\"output_tokens\":5}}"
+    },
+    {
+      "name": "negative_zero_usage_input_tokens_rejected",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"usage.update\",\"payload\":{\"kind\":\"final\",\"input_tokens\":-0,\"output_tokens\":5}}"
+    },
+    {
+      "name": "unsafe_int_usage_input_tokens_rejected",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"usage.update\",\"payload\":{\"kind\":\"final\",\"input_tokens\":9007199254740993,\"output_tokens\":5}}"
     }
   ]
 }

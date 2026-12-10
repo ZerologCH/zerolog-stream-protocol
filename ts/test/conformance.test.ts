@@ -273,8 +273,8 @@ test("StreamTracker defaults to O(1) memory (recordTranscript=false) with opt-in
   }
   assert.equal(tracker.trackedCount(), 1);
   assert.deepEqual(tracker.getCursor("s_long"), { epoch: 1n, lastAppliedSeq: 1000n });
-  // Default mode MUST NOT accumulate unbounded canonical transcript strings
-  assert.equal(tracker.getCanonicalDigestInput("s_long"), "");
+  // Default mode MUST NOT accumulate unbounded canonical transcript strings (returns undefined)
+  assert.equal(tracker.getCanonicalDigestInput("s_long"), undefined);
   assert.equal(tracker.removeStream("s_long"), true);
   assert.equal(tracker.trackedCount(), 0);
 
@@ -314,4 +314,18 @@ test("decodeEnvelopeStr sustains high throughput (< 25 us/frame) with strict pre
   }
   const usPerFrame = ((performance.now() - t0) * 1000) / N;
   assert.ok(usPerFrame < 25, `expected decodeEnvelopeStr < 25 us/frame, got ${usPerFrame.toFixed(2)} us`);
+
+  // Literal lone surrogate + escaped low surrogate MUST be rejected
+  const mixedSurrogate = `{"v":1,"stream_id":"s_1","run_id":"r_1","epoch":"1","seq":"1","type":"text.delta","payload":{"message_id":"m_1","text":"\ud83d\\ude00"}}`;
+  assert.throws(
+    () => decodeEnvelopeStr(mixedSurrogate, DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "malformed_json",
+  );
+
+  // Free-form JSON inside state.snapshot.state allows arbitrary numeric values even when key matches envelope/payload names
+  const freeform = decodeEnvelopeStr(
+    `{"v":1,"stream_id":"s_1","run_id":"r_1","epoch":"1","seq":"1","type":"state.snapshot","payload":{"snapshot_seq":"1","state":{"rows":1.5,"v":2.5,"cols":1e3,"ts_ms":9007199254740993}}}`,
+    DEFAULT_LIMITS,
+  );
+  assert.equal(freeform.type, "state.snapshot");
 });

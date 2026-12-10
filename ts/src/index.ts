@@ -228,9 +228,11 @@ const IDEMPOTENCY_REQUIRED_TYPES: ReadonlySet<string> = new Set([
   "auth.refresh",
 ]);
 
-const INTEGER_ONLY_FIELDS: ReadonlySet<string> = new Set([
-  "v",
-  "ts_ms",
+// Integer-only envelope root fields (checked strictly at depth 1).
+const ENVELOPE_UINT_FIELDS: ReadonlySet<string> = new Set(["v", "ts_ms"]);
+
+// Integer-only top-level payload fields (checked strictly at depth 2 under `payload`, NEVER inside free-form state/value).
+const PAYLOAD_UINT_FIELDS: ReadonlySet<string> = new Set([
   "input_tokens",
   "output_tokens",
   "cached_input_tokens",
@@ -246,18 +248,11 @@ const INTEGER_ONLY_FIELDS: ReadonlySet<string> = new Set([
   "size_bytes",
   "expires_at_ms",
   "expires_in_ms",
-  "add_events",
-  "add_bytes",
-  "exit_code",
-  "max_frame_bytes",
-  "heartbeat_ms",
-  "server_time_ms",
-  "fence_committed_ms",
 ]);
 
 const OPAQUE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const DECIMAL_U64_RE = /^(0|[1-9][0-9]{0,19})$/;
-const STRICT_INT_TOKEN_RE = /^-?(0|[1-9][0-9]*)$/;
+const STRICT_UINT_TOKEN_RE = /^(0|[1-9][0-9]*)$/;
 const EVENT_TYPE_RE = /^(hello|heartbeat|error|[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+)$/;
 const TRACEPARENT_RE = /^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
 const ERROR_CODE_RE = /^[A-Z0-9_]{1,64}$/;
@@ -376,12 +371,20 @@ const PRESCAN_ARR = 1;
  * - rejects float/exponent syntax (`1.0`, `1e20`) and unsafe integers for integer-only ZSP fields
  */
 export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS): void {
+  prescanJsonInternal(raw, limits);
+}
+
+function prescanJsonInternal(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS): Set<string> | null {
   const wireLen = utf8ByteLength(raw);
   if (wireLen > limits.maxFrameBytes) {
     throw new ZspProtocolError("frame_too_large", `Frame ${wireLen} > ${limits.maxFrameBytes}`);
   }
   if (raw.charCodeAt(0) === 0xfeff) {
     throw new ZspProtocolError("malformed_json", "UTF-8 BOM is forbidden");
+  }
+  const maybeWellFormed = (raw as unknown as { isWellFormed?: () => boolean }).isWellFormed;
+  if (typeof maybeWellFormed === "function" && !maybeWellFormed.call(raw)) {
+    throw new ZspProtocolError("malformed_json", "Lone UTF-16 surrogate is forbidden");
   }
 
   const n = raw.length;
@@ -395,6 +398,7 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
   const first: boolean[] = [];
   let depth = 0;
   let rootDone = false;
+  let badPayloadInts: Set<string> | null = null;
   const maxStr = limits.maxStringBytes;
 
   const skipWs = (): void => {
@@ -662,14 +666,38 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
       if (!isLiteral && !Number.isFinite(Number(token))) {
         throw new ZspProtocolError("malformed_json", `Non-finite or invalid JSON token '${token}'`);
       }
-      if (currentFieldKey !== null && !isLiteral && INTEGER_ONLY_FIELDS.has(currentFieldKey)) {
-        if (!STRICT_INT_TOKEN_RE.test(token)) {
-          throw new ZspProtocolError("malformed_json", `Non-integer syntax '${token}' for integer field '${currentFieldKey}'`);
-        }
-        if (token.length > 15) {
-          const asBig = BigInt(token);
-          if (asBig > 9007199254740991n || asBig < -9007199254740991n) {
-            throw new ZspProtocolError("malformed_json", `Integer exceeds safe precision for field '${currentFieldKey}'`);
+      if (currentFieldKey !== null && !isLiteral) {
+        if (depth === 1 && kind[0] === PRESCAN_OBJ && ENVELOPE_UINT_FIELDS.has(currentFieldKey)) {
+          if (!STRICT_UINT_TOKEN_RE.test(token)) {
+            throw new ZspProtocolError("malformed_json", `Non-integer syntax '${token}' for envelope field '${currentFieldKey}'`);
+          }
+          if (token.length > 15 && BigInt(token) > 9007199254740991n) {
+            throw new ZspProtocolError("malformed_json", `Integer exceeds safe precision for envelope field '${currentFieldKey}'`);
+          }
+        } else if (
+          depth === 2 &&
+          kind[0] === PRESCAN_OBJ &&
+          lastKey[0] === "payload" &&
+          kind[1] === PRESCAN_OBJ &&
+          PAYLOAD_UINT_FIELDS.has(currentFieldKey)
+        ) {
+          if (!STRICT_UINT_TOKEN_RE.test(token) || (token.length > 15 && BigInt(token) > 9007199254740991n)) {
+            if (badPayloadInts === null) badPayloadInts = new Set();
+            badPayloadInts.add(currentFieldKey);
+          }
+        } else if (
+          depth === 4 &&
+          kind[0] === PRESCAN_OBJ &&
+          lastKey[0] === "payload" &&
+          kind[1] === PRESCAN_OBJ &&
+          lastKey[1] === "credits" &&
+          kind[2] === PRESCAN_ARR &&
+          kind[3] === PRESCAN_OBJ &&
+          (currentFieldKey === "add_events" || currentFieldKey === "add_bytes")
+        ) {
+          if (!STRICT_UINT_TOKEN_RE.test(token) || (token.length > 15 && BigInt(token) > 9007199254740991n)) {
+            if (badPayloadInts === null) badPayloadInts = new Set();
+            badPayloadInts.add(`credits.${currentFieldKey}`);
           }
         }
       }
@@ -680,6 +708,7 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
   if (depth > 0 || !rootDone) {
     throw new ZspProtocolError("malformed_json", "Incomplete JSON");
   }
+  return badPayloadInts;
 }
 
 const ALLOWED_ENVELOPE_KEYS = new Set([
@@ -708,8 +737,20 @@ function assertAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<st
   }
 }
 
-function assertNonNegInt(val: unknown, name: string, max?: number): number {
-  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0 || (max !== undefined && val > max)) {
+function assertNonNegInt(
+  val: unknown,
+  name: string,
+  max?: number,
+  badInts?: Set<string> | null,
+  badKey?: string,
+): number {
+  if (
+    (badInts && badInts.has(badKey ?? name)) ||
+    typeof val !== "number" ||
+    !Number.isSafeInteger(val) ||
+    val < 0 ||
+    (max !== undefined && val > max)
+  ) {
     throw new ZspProtocolError("invalid_payload", `Invalid integer field ${name}`);
   }
   return val;
@@ -732,17 +773,25 @@ export function decodeEnvelopeBytes(raw: Uint8Array, limits: ProtocolLimits = DE
 }
 
 export function decodeEnvelopeStr(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS): Envelope {
-  prescanJson(raw, limits);
+  const badPayloadInts = prescanJsonInternal(raw, limits);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (err) {
     throw new ZspProtocolError("malformed_json", String(err));
   }
-  return validateEnvelope(parsed, limits);
+  return validateEnvelopeInternal(parsed, limits, badPayloadInts);
 }
 
 export function validateEnvelope(input: unknown, limits: ProtocolLimits = DEFAULT_LIMITS): Envelope {
+  return validateEnvelopeInternal(input, limits, null);
+}
+
+function validateEnvelopeInternal(
+  input: unknown,
+  limits: ProtocolLimits,
+  badPayloadInts: Set<string> | null,
+): Envelope {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new ZspProtocolError("malformed_json", "Envelope must be a JSON object");
   }
@@ -823,7 +872,7 @@ export function validateEnvelope(input: unknown, limits: ProtocolLimits = DEFAUL
     if (seq === 0n) throw new ZspProtocolError("invalid_stream_seq", "Stream event requires seq >= 1");
   }
 
-  validatePayload(obj.type, obj.payload as Record<string, unknown>, limits);
+  validatePayload(obj.type, obj.payload as Record<string, unknown>, limits, badPayloadInts);
   return obj as unknown as Envelope;
 }
 
@@ -855,7 +904,12 @@ const K_RESUME_REQ = new Set(["resume_token", "page_index", "total_pages", "curs
 const K_RESUME_CUR = new Set(["stream_id", "epoch", "last_seq"]);
 const VALID_PATCH_OPS = new Set(["add", "remove", "replace", "move", "copy", "test"]);
 
-function validatePayload(eventType: string, payload: Record<string, unknown>, limits: ProtocolLimits): void {
+function validatePayload(
+  eventType: string,
+  payload: Record<string, unknown>,
+  limits: ProtocolLimits,
+  badInts: Set<string> | null,
+): void {
   switch (eventType) {
     case "text.delta": {
       assertAllowedKeys(payload, K_TEXT_DELTA, eventType);
@@ -883,7 +937,7 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
         throw new ZspProtocolError("invalid_payload", "Contradictory error class and retryable flag");
       }
       if (typeof payload.message !== "string" || utf8ByteLength(payload.message) > 2048) throw new ZspProtocolError("invalid_payload", "Invalid error message");
-      if (payload.retry_after_ms !== undefined && payload.retry_after_ms !== null) assertNonNegInt(payload.retry_after_ms, "retry_after_ms");
+      if (payload.retry_after_ms !== undefined && payload.retry_after_ms !== null) assertNonNegInt(payload.retry_after_ms, "retry_after_ms", undefined, badInts);
       if (payload.scope !== undefined && payload.scope !== "stream" && payload.scope !== "session" && payload.scope !== "connection") {
         throw new ZspProtocolError("invalid_payload", "Invalid error scope");
       }
@@ -895,10 +949,10 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
     case "usage.update": {
       assertAllowedKeys(payload, K_USAGE, eventType);
       if (payload.kind !== "estimated" && payload.kind !== "final") throw new ZspProtocolError("invalid_payload", "Invalid usage kind");
-      assertNonNegInt(payload.input_tokens, "input_tokens");
-      assertNonNegInt(payload.output_tokens, "output_tokens");
+      assertNonNegInt(payload.input_tokens, "input_tokens", undefined, badInts);
+      assertNonNegInt(payload.output_tokens, "output_tokens", undefined, badInts);
       for (const opt of ["cached_input_tokens", "cache_creation_tokens", "reasoning_tokens"] as const) {
-        if (payload[opt] !== undefined) assertNonNegInt(payload[opt], opt);
+        if (payload[opt] !== undefined) assertNonNegInt(payload[opt], opt, undefined, badInts);
       }
       break;
     }
@@ -912,8 +966,8 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
     }
     case "terminal.resize": {
       assertAllowedKeys(payload, K_TERM_RESIZE, eventType);
-      const cols = assertNonNegInt(payload.cols, "cols", 1000);
-      const rows = assertNonNegInt(payload.rows, "rows", 1000);
+      const cols = assertNonNegInt(payload.cols, "cols", 1000, badInts);
+      const rows = assertNonNegInt(payload.rows, "rows", 1000, badInts);
       if (cols < 1 || rows < 1) throw new ZspProtocolError("invalid_payload", "cols/rows must be 1..=1000");
       break;
     }
@@ -932,9 +986,9 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
       if (typeof payload.mime_type !== "string" || utf8ByteLength(payload.mime_type) < 3 || utf8ByteLength(payload.mime_type) > 128) {
         throw new ZspProtocolError("invalid_payload", "Invalid mime_type");
       }
-      assertNonNegInt(payload.size_bytes, "size_bytes");
+      assertNonNegInt(payload.size_bytes, "size_bytes", undefined, badInts);
       if (!isValidSha256Hex(payload.sha256)) throw new ZspProtocolError("invalid_payload", "Invalid sha256");
-      assertNonNegInt(payload.expires_at_ms, "expires_at_ms");
+      assertNonNegInt(payload.expires_at_ms, "expires_at_ms", undefined, badInts);
       if (payload.url !== undefined && (typeof payload.url !== "string" || utf8ByteLength(payload.url) > 2048)) {
         throw new ZspProtocolError("invalid_payload", "Invalid url");
       }
@@ -946,9 +1000,11 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
       if (!payload.state || typeof payload.state !== "object" || Array.isArray(payload.state)) {
         throw new ZspProtocolError("invalid_payload", "state.snapshot state must be object");
       }
+      if (payload.part_index !== undefined) assertNonNegInt(payload.part_index, "part_index", 63, badInts);
+      if (payload.total_parts !== undefined) assertNonNegInt(payload.total_parts, "total_parts", 64, badInts);
       if (payload.part_index !== undefined && payload.total_parts !== undefined) {
-        const pi = assertNonNegInt(payload.part_index, "part_index", 63);
-        const tp = assertNonNegInt(payload.total_parts, "total_parts", 64);
+        const pi = payload.part_index as number;
+        const tp = payload.total_parts as number;
         if (tp < 1 || pi >= tp) throw new ZspProtocolError("invalid_payload", "Invalid snapshot pagination");
       }
       if (payload.checksum_sha256 !== undefined && !isValidSha256Hex(payload.checksum_sha256)) {
@@ -1021,9 +1077,9 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
         const item = raw as Record<string, unknown>;
         assertAllowedKeys(item, K_FLOW_ITEM, "flow.credit.item");
         if (!isValidOpaqueId(item.stream_id)) throw new ZspProtocolError("invalid_identifier", "Invalid credit stream_id");
-        const ev = assertNonNegInt(item.add_events, "add_events", 10_000);
+        const ev = assertNonNegInt(item.add_events, "add_events", 10_000, badInts, "credits.add_events");
         if (ev < 1) throw new ZspProtocolError("invalid_payload", "add_events must be >= 1");
-        if (item.add_bytes !== undefined) assertNonNegInt(item.add_bytes, "add_bytes", 1_048_576);
+        if (item.add_bytes !== undefined) assertNonNegInt(item.add_bytes, "add_bytes", 1_048_576, badInts, "credits.add_bytes");
       }
       break;
     }
@@ -1033,7 +1089,7 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
       if (!isValidOpaqueId(payload.interaction_nonce)) throw new ZspProtocolError("invalid_identifier", "Invalid interaction_nonce");
       if (payload.kind !== "approval" && payload.kind !== "question" && payload.kind !== "form") throw new ZspProtocolError("invalid_payload", "Invalid kind");
       if (typeof payload.prompt !== "string" || utf8ByteLength(payload.prompt) < 1 || utf8ByteLength(payload.prompt) > 4096) throw new ZspProtocolError("invalid_payload", "Invalid prompt");
-      const exp = assertNonNegInt(payload.expires_in_ms, "expires_in_ms", 3_600_000);
+      const exp = assertNonNegInt(payload.expires_in_ms, "expires_in_ms", 3_600_000, badInts);
       if (exp < 1) throw new ZspProtocolError("invalid_payload", "expires_in_ms must be >= 1");
       if (payload.timeout_action !== "deny" && payload.timeout_action !== "cancel") throw new ZspProtocolError("invalid_payload", "Invalid timeout_action");
       if (payload.args_sha256 !== undefined && !isValidSha256Hex(payload.args_sha256)) throw new ZspProtocolError("invalid_payload", "Invalid args_sha256");
@@ -1062,7 +1118,7 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
       assertAllowedKeys(payload, K_AUTH_CHAL, eventType);
       if (!isValidOpaqueId(payload.challenge_id)) throw new ZspProtocolError("invalid_identifier", "Invalid challenge_id");
       parseDecimalU64(payload.auth_gen);
-      assertNonNegInt(payload.expires_at_ms, "expires_at_ms");
+      assertNonNegInt(payload.expires_at_ms, "expires_at_ms", undefined, badInts);
       if (payload.reason !== "expiring_soon" && payload.reason !== "reverify") throw new ZspProtocolError("invalid_payload", "Invalid auth.challenge reason");
       break;
     }
@@ -1080,7 +1136,7 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
     case "auth.ack": {
       assertAllowedKeys(payload, K_AUTH_ACK, eventType);
       parseDecimalU64(payload.auth_gen);
-      assertNonNegInt(payload.expires_at_ms, "expires_at_ms");
+      assertNonNegInt(payload.expires_at_ms, "expires_at_ms", undefined, badInts);
       break;
     }
     case "resume.request": {
@@ -1088,8 +1144,8 @@ function validatePayload(eventType: string, payload: Record<string, unknown>, li
       if (typeof payload.resume_token !== "string") throw new ZspProtocolError("invalid_payload", "Invalid resume_token");
       const tokBytes = utf8ByteLength(payload.resume_token);
       if (tokBytes < 16 || tokBytes > 1024) throw new ZspProtocolError("invalid_payload", "Invalid resume_token byte length");
-      const pi = assertNonNegInt(payload.page_index, "page_index", 63);
-      const tp = assertNonNegInt(payload.total_pages, "total_pages", 64);
+      const pi = assertNonNegInt(payload.page_index, "page_index", 63, badInts);
+      const tp = assertNonNegInt(payload.total_pages, "total_pages", 64, badInts);
       if (tp < 1 || pi >= tp) throw new ZspProtocolError("invalid_payload", "Invalid resume pagination");
       if (!Array.isArray(payload.cursors) || payload.cursors.length > limits.maxCursorsPerResumePage) {
         throw new ZspProtocolError("invalid_payload", "Resume cursor page exceeds cap");
@@ -1532,6 +1588,7 @@ export class StreamTracker {
 
   /** Returns the canonical transcript input used for SHA-256 content digest parity (requires `recordTranscript: true`). */
   getCanonicalDigestInput(streamId: string): string | undefined {
+    if (!this.recordTranscript) return undefined;
     const s = this.streams.get(streamId);
     return s ? s.canonicalLines.join("") : undefined;
   }
