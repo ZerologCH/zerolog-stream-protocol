@@ -631,7 +631,9 @@ fn validate_payload(
                 return Err(err("invalid sha256 hex".into()));
             }
             if p.size_bytes > MAX_SAFE_JSON_INT || p.expires_at_ms > MAX_SAFE_JSON_INT {
-                return Err(err("media.ref integer field exceeds safe integer 2^53-1".into()));
+                return Err(err(
+                    "media.ref integer field exceeds safe integer 2^53-1".into()
+                ));
             }
             if let Some(u) = &p.url {
                 if u.len() > 2048 {
@@ -846,7 +848,9 @@ fn validate_payload(
                 return Err(ProtocolError::InvalidIdentifier("payload.challenge_id"));
             }
             if p.expires_at_ms > MAX_SAFE_JSON_INT {
-                return Err(err("auth.challenge expires_at_ms exceeds safe integer 2^53-1".into()));
+                return Err(err(
+                    "auth.challenge expires_at_ms exceeds safe integer 2^53-1".into(),
+                ));
             }
             if !matches!(p.reason.as_str(), "expiring_soon" | "reverify") {
                 return Err(err("invalid auth.challenge reason".into()));
@@ -873,7 +877,9 @@ fn validate_payload(
             let p: AuthAckPayload =
                 serde_json::from_value(payload.clone()).map_err(|e| err(e.to_string()))?;
             if p.expires_at_ms > MAX_SAFE_JSON_INT {
-                return Err(err("auth.ack expires_at_ms exceeds safe integer 2^53-1".into()));
+                return Err(err(
+                    "auth.ack expires_at_ms exceeds safe integer 2^53-1".into()
+                ));
             }
         }
         "resume.request" => {
