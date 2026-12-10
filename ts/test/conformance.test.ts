@@ -256,3 +256,62 @@ test("bounds, escape inflation, BOM bytes, UTF-8 byte lengths, and bounded Strea
   }
   assert.equal(tracker.trackedCount(), 0);
 });
+
+test("StreamTracker defaults to O(1) memory (recordTranscript=false) with opt-in transcript & eviction helpers", () => {
+  const tracker = new StreamTracker();
+  for (let i = 1; i <= 1000; i++) {
+    const out = tracker.observe({
+      v: 1,
+      stream_id: "s_long",
+      run_id: "r_1",
+      epoch: "1",
+      seq: String(i),
+      type: "text.delta",
+      payload: { message_id: "m_1", text: "tok " },
+    });
+    assert.equal(out.kind, "apply");
+  }
+  assert.equal(tracker.trackedCount(), 1);
+  assert.deepEqual(tracker.getCursor("s_long"), { epoch: 1n, lastAppliedSeq: 1000n });
+  // Default mode MUST NOT accumulate unbounded canonical transcript strings
+  assert.equal(tracker.getCanonicalDigestInput("s_long"), "");
+  assert.equal(tracker.removeStream("s_long"), true);
+  assert.equal(tracker.trackedCount(), 0);
+
+  // Opt-in transcript recording for conformance SHA-256 verification
+  const recording = new StreamTracker(undefined, { recordTranscript: true });
+  recording.observe({
+    v: 1,
+    stream_id: "s_rec",
+    run_id: "r_1",
+    epoch: "1",
+    seq: "1",
+    type: "text.delta",
+    payload: { message_id: "m_1", text: "hi" },
+  });
+  assert.ok((recording.getCanonicalDigestInput("s_rec") ?? "").includes("s_rec|1|1|text.delta|"));
+  recording.clear();
+  assert.equal(recording.trackedCount(), 0);
+});
+
+test("decodeEnvelopeStr sustains high throughput (< 25 us/frame) with strict prescan parity", () => {
+  const sample = JSON.stringify({
+    v: 1,
+    stream_id: "agent-0001",
+    run_id: "run-agent-0001",
+    epoch: "1",
+    seq: "42",
+    type: "text.delta",
+    payload: { message_id: "m_1", text: "Hello streaming world! " },
+  });
+  for (let i = 0; i < 500; i++) {
+    decodeEnvelopeStr(sample, DEFAULT_LIMITS);
+  }
+  const N = 20_000;
+  const t0 = performance.now();
+  for (let i = 0; i < N; i++) {
+    decodeEnvelopeStr(sample, DEFAULT_LIMITS);
+  }
+  const usPerFrame = ((performance.now() - t0) * 1000) / N;
+  assert.ok(usPerFrame < 25, `expected decodeEnvelopeStr < 25 us/frame, got ${usPerFrame.toFixed(2)} us`);
+});

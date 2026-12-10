@@ -267,8 +267,31 @@ const textEncoder = new TextEncoder();
 // CRITICAL (B1): ignoreBOM: true so UTF-8 BOM is NEVER silently stripped!
 const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+/** Zero-allocation exact UTF-8 byte length (matches TextEncoder: valid surrogate pair = 4B, lone surrogate = 3B). */
 export function utf8ByteLength(str: string): number {
-  return textEncoder.encode(str).byteLength;
+  let bytes = 0;
+  const len = str.length;
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) {
+      bytes += 1;
+    } else if (c < 0x800) {
+      bytes += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 < len) {
+        const nx = str.charCodeAt(i + 1);
+        if (nx >= 0xdc00 && nx <= 0xdfff) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 /** Zero-allocation comparison for two validated canonical decimal u64 strings. */
@@ -331,32 +354,26 @@ export function canonicalJsonString(value: unknown): string {
   return "null";
 }
 
-function hasLoneSurrogate(str: string): boolean {
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        i++; // valid surrogate pair
-      } else {
-        return true;
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
+function isHexCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
 }
 
+function hexNibble(c: number): number {
+  return c <= 57 ? c - 48 : c <= 70 ? c - 55 : c - 87;
+}
+
+const PRESCAN_OBJ = 0;
+const PRESCAN_ARR = 1;
+
 /**
- * Single-pass bounded JSON pre-scanner enforcing exact parity with Rust `prescan_json`:
+ * Single-pass allocation-light bounded JSON pre-scanner enforcing exact parity with Rust `prescan_json`:
  * - wire size <= maxFrameBytes
  * - rejects leading UTF-8 BOM
  * - rejects nesting depth > maxJsonDepth
  * - rejects BOTH encoded wire bytes AND decoded UTF-8 bytes > maxStringBytes
  * - rejects lone UTF-16 surrogates (`\ud800`..`\udfff`)
  * - rejects duplicate keys in any object
- * - rejects float/exponent syntax (`1.0`, `1e20`) for integer-only ZSP fields
+ * - rejects float/exponent syntax (`1.0`, `1e20`) and unsafe integers for integer-only ZSP fields
  */
 export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS): void {
   const wireLen = utf8ByteLength(raw);
@@ -367,22 +384,18 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
     throw new ZspProtocolError("malformed_json", "UTF-8 BOM is forbidden");
   }
 
-  type Frame =
-    | {
-        kind: "obj";
-        keys: Set<string>;
-        lastKey: string | null;
-        expectKey: boolean;
-        expectColon: boolean;
-        expectValue: boolean;
-        first: boolean;
-      }
-    | { kind: "arr"; expectValue: boolean; first: boolean };
-
-  const stack: Frame[] = [];
-  let i = 0;
   const n = raw.length;
+  let i = 0;
+  const kind: number[] = [];
+  const keys: Array<Set<string> | null> = [];
+  const lastKey: Array<string | null> = [];
+  const expectKey: boolean[] = [];
+  const expectColon: boolean[] = [];
+  const expectValue: boolean[] = [];
+  const first: boolean[] = [];
+  let depth = 0;
   let rootDone = false;
+  const maxStr = limits.maxStringBytes;
 
   const skipWs = (): void => {
     while (i < n) {
@@ -392,52 +405,144 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
     }
   };
 
-  const readString = (): string => {
+  let encBytes = 0;
+  let decBytes = 0;
+  let pendingHigh = false;
+  let lone = false;
+
+  const addUnit = (u: number): void => {
+    if (u >= 0xd800 && u <= 0xdbff) {
+      if (pendingHigh) {
+        lone = true;
+        decBytes += 3;
+      }
+      pendingHigh = true;
+    } else if (u >= 0xdc00 && u <= 0xdfff) {
+      if (pendingHigh) {
+        pendingHigh = false;
+        decBytes += 4;
+      } else {
+        lone = true;
+        decBytes += 3;
+      }
+    } else {
+      if (pendingHigh) {
+        lone = true;
+        pendingHigh = false;
+        decBytes += 3;
+      }
+      decBytes += u < 0x80 ? 1 : u < 0x800 ? 2 : 3;
+    }
+  };
+
+  const encWidthAt = (pos: number): number => {
+    const c = raw.charCodeAt(pos);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const nx = raw.charCodeAt(pos + 1);
+      return pos + 1 < n && nx >= 0xdc00 && nx <= 0xdfff ? 4 : 3;
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) return 3;
+    return c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  };
+
+  const readString = (wantValue: boolean): string | null => {
     if (raw.charCodeAt(i) !== 34) {
       throw new ZspProtocolError("malformed_json", "Expected string");
     }
     const start = i;
     i++;
-    let escaped = false;
+    encBytes = 0;
+    decBytes = 0;
+    pendingHigh = false;
+    lone = false;
+    let badEscape = false;
+    let hasEscape = false;
     while (i < n) {
       const c = raw.charCodeAt(i);
-      if (escaped) {
-        escaped = false;
-        i++;
-        continue;
-      }
-      if (c === 92) {
-        escaped = true;
+      if (c >= 0x20 && c < 0x80 && c !== 34 && c !== 92) {
+        encBytes++;
+        if (pendingHigh) {
+          lone = true;
+          pendingHigh = false;
+          decBytes += 3;
+        }
+        decBytes++;
         i++;
         continue;
       }
       if (c === 34) {
-        const innerEncoded = raw.slice(start + 1, i);
-        const encodedBytes = utf8ByteLength(innerEncoded);
-        if (encodedBytes > limits.maxStringBytes) {
-          throw new ZspProtocolError("string_too_large", `Encoded string ${encodedBytes} > ${limits.maxStringBytes}`);
+        if (pendingHigh) {
+          lone = true;
+          decBytes += 3;
         }
-        const slice = raw.slice(start, i + 1);
-        i++;
-        let decoded: string;
-        try {
-          decoded = JSON.parse(slice) as string;
-        } catch {
+        if (encBytes > maxStr) {
+          throw new ZspProtocolError("string_too_large", `Encoded string ${encBytes} > ${maxStr}`);
+        }
+        if (badEscape) {
           throw new ZspProtocolError("malformed_json", "Invalid JSON string escape");
         }
-        if (hasLoneSurrogate(decoded)) {
+        if (lone) {
           throw new ZspProtocolError("malformed_json", "Lone UTF-16 surrogate is forbidden");
         }
-        const byteLen = utf8ByteLength(decoded);
-        if (byteLen > limits.maxStringBytes) {
-          throw new ZspProtocolError("string_too_large", `String ${byteLen} > ${limits.maxStringBytes}`);
+        if (decBytes > maxStr) {
+          throw new ZspProtocolError("string_too_large", `String ${decBytes} > ${maxStr}`);
         }
-        return decoded;
+        const end = i;
+        i++;
+        if (!wantValue) return null;
+        return hasEscape ? (JSON.parse(raw.slice(start, end + 1)) as string) : raw.slice(start + 1, end);
+      }
+      if (c === 92) {
+        hasEscape = true;
+        encBytes += 1;
+        if (i + 1 >= n) {
+          i++;
+          continue;
+        }
+        const e = raw.charCodeAt(i + 1);
+        if (
+          e === 117 &&
+          i + 5 < n &&
+          isHexCode(raw.charCodeAt(i + 2)) &&
+          isHexCode(raw.charCodeAt(i + 3)) &&
+          isHexCode(raw.charCodeAt(i + 4)) &&
+          isHexCode(raw.charCodeAt(i + 5))
+        ) {
+          encBytes += 5;
+          addUnit(
+            (hexNibble(raw.charCodeAt(i + 2)) << 12) |
+              (hexNibble(raw.charCodeAt(i + 3)) << 8) |
+              (hexNibble(raw.charCodeAt(i + 4)) << 4) |
+              hexNibble(raw.charCodeAt(i + 5)),
+          );
+          i += 6;
+          continue;
+        }
+        if (e === 34 || e === 92 || e === 47 || e === 98 || e === 102 || e === 110 || e === 114 || e === 116) {
+          encBytes += 1;
+          addUnit(e === 34 || e === 92 || e === 47 ? e : 10);
+          i += 2;
+          continue;
+        }
+        badEscape = true;
+        const w = encWidthAt(i + 1);
+        encBytes += w;
+        i += w === 4 ? 3 : 2;
+        continue;
       }
       if (c < 0x20) {
         throw new ZspProtocolError("malformed_json", "Unescaped control char in JSON string");
       }
-      i++;
+      const w = encWidthAt(i);
+      encBytes += w;
+      if (w === 4) {
+        addUnit(c);
+        addUnit(raw.charCodeAt(i + 1));
+        i += 2;
+      } else {
+        addUnit(c);
+        i++;
+      }
     }
     throw new ZspProtocolError("malformed_json", "Unterminated JSON string");
   };
@@ -448,78 +553,79 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
   while (i < n) {
     skipWs();
     if (i >= n) break;
-    if (rootDone && stack.length === 0) {
+    if (rootDone && depth === 0) {
       throw new ZspProtocolError("malformed_json", "Trailing characters");
     }
 
-    const top = stack[stack.length - 1];
+    const top = depth - 1;
     let currentFieldKey: string | null = null;
-    if (top && top.kind === "obj") {
-      if (top.expectKey) {
-        if (raw.charCodeAt(i) === 125 && top.first) {
+    if (depth > 0 && kind[top] === PRESCAN_OBJ) {
+      if (expectKey[top]) {
+        if (raw.charCodeAt(i) === 125 && first[top]) {
           i++;
-          stack.pop();
-          if (stack.length === 0) rootDone = true;
+          depth--;
+          if (depth === 0) rootDone = true;
           continue;
         }
-        const key = readString();
-        if (top.keys.has(key)) {
+        const key = readString(true) as string;
+        const set = keys[top] as Set<string>;
+        if (set.has(key)) {
           throw new ZspProtocolError("duplicate_key", `Duplicate JSON key: ${key}`);
         }
-        top.keys.add(key);
-        top.lastKey = key;
-        top.expectKey = false;
-        top.expectColon = true;
-        top.first = false;
+        set.add(key);
+        lastKey[top] = key;
+        expectKey[top] = false;
+        expectColon[top] = true;
+        first[top] = false;
         continue;
       }
-      if (top.expectColon) {
+      if (expectColon[top]) {
         if (raw.charCodeAt(i) !== 58) {
           throw new ZspProtocolError("malformed_json", "Expected ':'");
         }
         i++;
-        top.expectColon = false;
-        top.expectValue = true;
+        expectColon[top] = false;
+        expectValue[top] = true;
         continue;
       }
-      if (!top.expectValue) {
+      if (!expectValue[top]) {
         const c = raw.charCodeAt(i);
         if (c === 44) {
           i++;
-          top.expectKey = true;
+          expectKey[top] = true;
           continue;
         }
         if (c === 125) {
           i++;
-          stack.pop();
-          if (stack.length === 0) rootDone = true;
+          depth--;
+          if (depth === 0) rootDone = true;
           continue;
         }
         throw new ZspProtocolError("malformed_json", "Expected ',' or '}'");
       }
-      currentFieldKey = top.lastKey;
-      top.expectValue = false;
-    } else if (top && top.kind === "arr") {
-      if (top.expectValue) {
-        if (raw.charCodeAt(i) === 93 && top.first) {
+      currentFieldKey = lastKey[top] ?? null;
+      expectValue[top] = false;
+    } else if (depth > 0) {
+      if (expectValue[top]) {
+        if (raw.charCodeAt(i) === 93 && first[top]) {
           i++;
-          stack.pop();
-          if (stack.length === 0) rootDone = true;
+          depth--;
+          if (depth === 0) rootDone = true;
           continue;
         }
-        top.expectValue = false;
-        top.first = false;
+        expectValue[top] = false;
+        first[top] = false;
       } else {
         const c = raw.charCodeAt(i);
         if (c === 44) {
           i++;
-          top.expectValue = true;
+          expectValue[top] = true;
           continue;
         }
         if (c === 93) {
           i++;
-          stack.pop();
-          if (stack.length === 0) rootDone = true;
+          depth--;
+          if (depth === 0) rootDone = true;
           continue;
         }
         throw new ZspProtocolError("malformed_json", "Expected ',' or ']'");
@@ -527,29 +633,22 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
     }
 
     const ch = raw.charCodeAt(i);
-    if (ch === 123) {
-      if (stack.length + 1 > limits.maxJsonDepth) {
+    if (ch === 123 || ch === 91) {
+      if (depth + 1 > limits.maxJsonDepth) {
         throw new ZspProtocolError("depth_exceeded", `Depth > ${limits.maxJsonDepth}`);
       }
       i++;
-      stack.push({
-        kind: "obj",
-        keys: new Set(),
-        lastKey: null,
-        expectKey: true,
-        expectColon: false,
-        expectValue: false,
-        first: true,
-      });
-    } else if (ch === 91) {
-      if (stack.length + 1 > limits.maxJsonDepth) {
-        throw new ZspProtocolError("depth_exceeded", `Depth > ${limits.maxJsonDepth}`);
-      }
-      i++;
-      stack.push({ kind: "arr", expectValue: true, first: true });
+      kind[depth] = ch === 123 ? PRESCAN_OBJ : PRESCAN_ARR;
+      keys[depth] = ch === 123 ? new Set<string>() : null;
+      lastKey[depth] = null;
+      expectKey[depth] = ch === 123;
+      expectColon[depth] = false;
+      expectValue[depth] = ch === 91;
+      first[depth] = true;
+      depth++;
     } else if (ch === 34) {
-      readString();
-      if (stack.length === 0) rootDone = true;
+      readString(false);
+      if (depth === 0) rootDone = true;
     } else {
       const start = i;
       while (i < n) {
@@ -559,33 +658,26 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
       }
       if (i === start) throw new ZspProtocolError("malformed_json", "Unexpected token");
       const token = raw.slice(start, i);
-      if (token !== "null" && token !== "true" && token !== "false") {
-        const num = Number(token);
-        if (!Number.isFinite(num)) {
-          throw new ZspProtocolError("malformed_json", `Non-finite or invalid JSON token '${token}'`);
-        }
+      const isLiteral = token === "null" || token === "true" || token === "false";
+      if (!isLiteral && !Number.isFinite(Number(token))) {
+        throw new ZspProtocolError("malformed_json", `Non-finite or invalid JSON token '${token}'`);
       }
-      if (
-        currentFieldKey !== null &&
-        INTEGER_ONLY_FIELDS.has(currentFieldKey) &&
-        token !== "null" &&
-        token !== "true" &&
-        token !== "false"
-      ) {
+      if (currentFieldKey !== null && !isLiteral && INTEGER_ONLY_FIELDS.has(currentFieldKey)) {
         if (!STRICT_INT_TOKEN_RE.test(token)) {
           throw new ZspProtocolError("malformed_json", `Non-integer syntax '${token}' for integer field '${currentFieldKey}'`);
         }
-        // Reject integers exceeding JS safe integer precision for non-decimalU64 integer fields
-        const asBig = BigInt(token);
-        if (asBig > 9007199254740991n || asBig < -9007199254740991n) {
-          throw new ZspProtocolError("malformed_json", `Integer exceeds safe precision for field '${currentFieldKey}'`);
+        if (token.length > 15) {
+          const asBig = BigInt(token);
+          if (asBig > 9007199254740991n || asBig < -9007199254740991n) {
+            throw new ZspProtocolError("malformed_json", `Integer exceeds safe precision for field '${currentFieldKey}'`);
+          }
         }
       }
-      if (stack.length === 0) rootDone = true;
+      if (depth === 0) rootDone = true;
     }
   }
 
-  if (stack.length > 0 || !rootDone) {
+  if (depth > 0 || !rootDone) {
     throw new ZspProtocolError("malformed_json", "Incomplete JSON");
   }
 }
@@ -1403,16 +1495,34 @@ export interface StreamCursorState {
   canonicalLines: string[];
 }
 
+export interface StreamTrackerOptions {
+  /**
+   * When true, retains per-event canonical digest lines for conformance SHA-256 verification.
+   * Defaults to `false` so long-running browser/server sessions stay strictly O(1) memory per stream.
+   */
+  recordTranscript?: boolean;
+}
+
 export class StreamTracker {
   private readonly maxStreams: number;
+  private readonly recordTranscript: boolean;
   private readonly streams = new Map<string, StreamCursorState>();
 
-  constructor(maxStreams: number = MAX_TOTAL_TRACKED_STREAMS) {
+  constructor(maxStreams: number = MAX_TOTAL_TRACKED_STREAMS, options: StreamTrackerOptions = {}) {
     this.maxStreams = maxStreams;
+    this.recordTranscript = options.recordTranscript === true;
   }
 
   trackedCount(): number {
     return this.streams.size;
+  }
+
+  removeStream(streamId: string): boolean {
+    return this.streams.delete(streamId);
+  }
+
+  clear(): void {
+    this.streams.clear();
   }
 
   getCursor(streamId: string): { epoch: bigint; lastAppliedSeq: bigint } | undefined {
@@ -1420,7 +1530,7 @@ export class StreamTracker {
     return s ? { epoch: s.epoch, lastAppliedSeq: s.lastAppliedSeq } : undefined;
   }
 
-  /** Returns the canonical transcript input used for SHA-256 content digest parity with Rust. */
+  /** Returns the canonical transcript input used for SHA-256 content digest parity (requires `recordTranscript: true`). */
   getCanonicalDigestInput(streamId: string): string | undefined {
     const s = this.streams.get(streamId);
     return s ? s.canonicalLines.join("") : undefined;
@@ -1462,7 +1572,7 @@ export class StreamTracker {
           existing.epoch = epoch;
           existing.lastAppliedSeq = snapSeq;
           existing.appliedCount += 1;
-          existing.canonicalLines.push(formatDigestLine(env));
+          if (this.recordTranscript) existing.canonicalLines.push(formatDigestLine(env));
           return { kind: "apply_snapshot" };
         }
         existing.duplicateCount += 1;
@@ -1483,7 +1593,7 @@ export class StreamTracker {
             existing.epoch = epoch;
             existing.lastAppliedSeq = 1n;
             existing.appliedCount += 1;
-            existing.canonicalLines.push(formatDigestLine(env));
+            if (this.recordTranscript) existing.canonicalLines.push(formatDigestLine(env));
             return { kind: "apply_reset" };
           }
         }
@@ -1503,7 +1613,7 @@ export class StreamTracker {
       }
       existing.lastAppliedSeq = seq;
       existing.appliedCount += 1;
-      existing.canonicalLines.push(formatDigestLine(env));
+      if (this.recordTranscript) existing.canonicalLines.push(formatDigestLine(env));
       return KNOWN_EVENT_TYPES.has(env.type) ? { kind: "apply" } : { kind: "apply_unknown_optional" };
     }
 
@@ -1519,7 +1629,7 @@ export class StreamTracker {
         lastAppliedSeq: snapSeq,
         appliedCount: 1,
         duplicateCount: 0,
-        canonicalLines: [formatDigestLine(env)],
+        canonicalLines: this.recordTranscript ? [formatDigestLine(env)] : [],
       });
       return { kind: "apply_snapshot" };
     }
@@ -1533,7 +1643,7 @@ export class StreamTracker {
       lastAppliedSeq: 1n,
       appliedCount: 1,
       duplicateCount: 0,
-      canonicalLines: [formatDigestLine(env)],
+      canonicalLines: this.recordTranscript ? [formatDigestLine(env)] : [],
     });
     return KNOWN_EVENT_TYPES.has(env.type) ? { kind: "apply" } : { kind: "apply_unknown_optional" };
   }

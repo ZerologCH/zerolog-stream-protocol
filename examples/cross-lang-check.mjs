@@ -64,7 +64,7 @@ for (const v of validDoc.vectors) {
 // 4. Compare Rust vs TS StreamTracker SHA-256 content digests byte-for-byte
 const negDoc = JSON.parse(fs.readFileSync(path.join(goldenDir, "negotiation-vectors.json"), "utf8"));
 for (const seqTest of negDoc.sequencing) {
-  const tracker = new StreamTracker();
+  const tracker = new StreamTracker(undefined, { recordTranscript: true });
   let lastSid = "";
   for (const step of seqTest.steps) {
     lastSid = step.stream_id;
