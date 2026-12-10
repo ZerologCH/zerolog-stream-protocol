@@ -392,6 +392,23 @@ pub fn decode_envelope_str(raw: &str, limits: ProtocolLimits) -> Result<Envelope
         }
     }
 
+    for opt_field in [
+        "root_run_id",
+        "parent_stream_id",
+        "agent_id",
+        "message_id",
+        "tool_call_id",
+        "ts_ms",
+        "traceparent",
+        "idempotency_key",
+    ] {
+        if matches!(obj.get(opt_field), Some(Value::Null)) {
+            return Err(ProtocolError::MalformedJson(format!(
+                "optional envelope field '{opt_field}' must be omitted rather than null"
+            )));
+        }
+    }
+
     let env: Envelope =
         serde_json::from_value(val).map_err(|e| ProtocolError::MalformedJson(e.to_string()))?;
     validate_envelope(&env, limits)?;

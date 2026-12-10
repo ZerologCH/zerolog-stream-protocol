@@ -88,6 +88,7 @@ pub struct SseFrameDecoder {
     event_name: Option<String>,
     event_id: Option<String>,
     data_buf: BytesMut,
+    has_data: bool,
     seen_first_line: bool,
 }
 
@@ -106,6 +107,7 @@ impl SseFrameDecoder {
             event_name: None,
             event_id: None,
             data_buf: BytesMut::with_capacity(4096),
+            has_data: false,
             seen_first_line: false,
         }
     }
@@ -117,11 +119,12 @@ impl SseFrameDecoder {
 
         while !slice.is_empty() {
             if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                if self.line_buf.len() + pos > max_line {
+                let total_len = self.line_buf.len() + pos;
+                if total_len > max_line {
                     self.reset_event();
                     self.line_buf.clear();
                     return Err(ProtocolError::FrameTooLarge {
-                        len: self.line_buf.len() + pos,
+                        len: total_len,
                         max: self.limits.max_frame_bytes,
                     });
                 }
@@ -165,6 +168,9 @@ impl SseFrameDecoder {
                     None => (&line_bytes[..], &[][..]),
                 };
 
+                // Strict UTF-8 on SSE field name (parity with TS decoder)
+                let _ = std::str::from_utf8(field).map_err(|_| ProtocolError::InvalidUtf8)?;
+
                 match field {
                     b"event" => {
                         let s =
@@ -189,11 +195,12 @@ impl SseFrameDecoder {
                         self.event_id = Some(s.to_string());
                     }
                     b"data" => {
-                        let extra = if self.data_buf.is_empty() { 0 } else { 1 };
-                        if self.data_buf.len() + extra + value.len() > self.limits.max_frame_bytes {
+                        let extra = if self.has_data { 1 } else { 0 };
+                        let total_data = self.data_buf.len() + extra + value.len();
+                        if total_data > self.limits.max_frame_bytes {
                             self.reset_event();
                             return Err(ProtocolError::FrameTooLarge {
-                                len: self.data_buf.len() + extra + value.len(),
+                                len: total_data,
                                 max: self.limits.max_frame_bytes,
                             });
                         }
@@ -201,15 +208,17 @@ impl SseFrameDecoder {
                             self.data_buf.extend_from_slice(b"\n");
                         }
                         self.data_buf.extend_from_slice(value);
+                        self.has_data = true;
                     }
                     _ => {}
                 }
             } else {
-                if self.line_buf.len() + slice.len() > max_line {
+                let total_len = self.line_buf.len() + slice.len();
+                if total_len > max_line {
                     self.reset_event();
                     self.line_buf.clear();
                     return Err(ProtocolError::FrameTooLarge {
-                        len: self.line_buf.len() + slice.len(),
+                        len: total_len,
                         max: self.limits.max_frame_bytes,
                     });
                 }
@@ -221,11 +230,12 @@ impl SseFrameDecoder {
     }
 
     fn flush_event(&mut self) -> Result<Option<DecodedSseEvent>, ProtocolError> {
-        if self.data_buf.is_empty() {
+        if !self.has_data {
             self.reset_event();
             return Ok(None);
         }
         let data = self.data_buf.split().freeze();
+        self.has_data = false;
         let event_name = self
             .event_name
             .take()
@@ -243,6 +253,7 @@ impl SseFrameDecoder {
         self.event_name = None;
         self.event_id = None;
         self.data_buf.clear();
+        self.has_data = false;
     }
 }
 
@@ -251,6 +262,17 @@ pub fn format_sse_frame(
     short_id: Option<&str>,
     limits: ProtocolLimits,
 ) -> Result<String, ProtocolError> {
+    if let Some(id) = short_id {
+        if id.len() > 128 {
+            return Err(ProtocolError::FrameTooLarge {
+                len: id.len(),
+                max: 128,
+            });
+        }
+        if id.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err(ProtocolError::InvalidIdentifier("sse_id"));
+        }
+    }
     let encoded = crate::validate::encode_envelope(envelope, limits)?;
     let json = String::from_utf8(encoded).map_err(|_| ProtocolError::InvalidUtf8)?;
     let mut out = String::with_capacity(json.len() + 48);

@@ -146,6 +146,16 @@
       "name": "invalid_usage_kind_rejected",
       "expected_error": "invalid_payload",
       "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"usage.update\",\"payload\":{\"kind\":\"approx\",\"input_tokens\":1,\"output_tokens\":2}}"
+    },
+    {
+      "name": "optional_field_null_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"traceparent\":null,\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "non_finite_number_overflow_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"state.snapshot\",\"payload\":{\"format\":\"json\",\"state\":{\"x\":1e999}}}"
     }
   ]
 }

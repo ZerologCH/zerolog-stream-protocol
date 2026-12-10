@@ -559,6 +559,12 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
       }
       if (i === start) throw new ZspProtocolError("malformed_json", "Unexpected token");
       const token = raw.slice(start, i);
+      if (token !== "null" && token !== "true" && token !== "false") {
+        const num = Number(token);
+        if (!Number.isFinite(num)) {
+          throw new ZspProtocolError("malformed_json", `Non-finite or invalid JSON token '${token}'`);
+        }
+      }
       if (
         currentFieldKey !== null &&
         INTEGER_ONLY_FIELDS.has(currentFieldKey) &&
@@ -571,8 +577,8 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
         }
         // Reject integers exceeding JS safe integer precision for non-decimalU64 integer fields
         const asBig = BigInt(token);
-        if (asBig > U64_MAX || asBig < -9007199254740991n) {
-          throw new ZspProtocolError("malformed_json", `Integer out of range for field '${currentFieldKey}'`);
+        if (asBig > 9007199254740991n || asBig < -9007199254740991n) {
+          throw new ZspProtocolError("malformed_json", `Integer exceeds safe precision for field '${currentFieldKey}'`);
         }
       }
       if (stack.length === 0) rootDone = true;
@@ -679,6 +685,11 @@ export function validateEnvelope(input: unknown, limits: ProtocolLimits = DEFAUL
     throw new ZspProtocolError("invalid_payload", "payload must be a JSON object");
   }
 
+  for (const field of ["root_run_id", "parent_stream_id", "agent_id", "message_id", "tool_call_id", "idempotency_key", "ts_ms", "traceparent"] as const) {
+    if (obj[field] === null) {
+      throw new ZspProtocolError("malformed_json", `Optional envelope field '${field}' must be omitted rather than null`);
+    }
+  }
   for (const field of ["root_run_id", "parent_stream_id", "agent_id", "message_id", "tool_call_id", "idempotency_key"] as const) {
     if (obj[field] !== undefined && !isValidOpaqueId(obj[field])) {
       throw new ZspProtocolError("invalid_identifier", `Invalid ${field}`);
@@ -1227,9 +1238,17 @@ function decodeStrictUtf8(bytes: Uint8Array): string {
 }
 
 export function formatSseFrame(env: Envelope, shortId?: string, limits: ProtocolLimits = DEFAULT_LIMITS): string {
+  if (shortId !== undefined) {
+    if (utf8ByteLength(shortId) > 128) {
+      throw new ZspProtocolError("frame_too_large", "SSE shortId > 128 bytes");
+    }
+    if (/[\r\n\0]/.test(shortId)) {
+      throw new ZspProtocolError("invalid_identifier", "SSE shortId must not contain CR, LF, or NUL");
+    }
+  }
   const bytes = encodeEnvelope(env, limits);
   const json = strictUtf8Decoder.decode(bytes);
-  return `event: zsp\n${shortId ? `id: ${shortId}\n` : ""}data: ${json}\n\n`;
+  return `event: zsp\n${shortId !== undefined ? `id: ${shortId}\n` : ""}data: ${json}\n\n`;
 }
 
 // --- Fail-Closed Capability Negotiation (ADR-0002 hardened) ---
