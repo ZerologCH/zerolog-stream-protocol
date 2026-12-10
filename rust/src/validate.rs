@@ -645,8 +645,18 @@ fn validate_payload(
             if !p.state.is_object() {
                 return Err(err("state.snapshot state must be an object".into()));
             }
+            if let Some(idx) = p.part_index {
+                if idx > 63 {
+                    return Err(err("invalid snapshot part_index".into()));
+                }
+            }
+            if let Some(total) = p.total_parts {
+                if total == 0 || total > 64 {
+                    return Err(err("invalid snapshot total_parts".into()));
+                }
+            }
             if let (Some(idx), Some(total)) = (p.part_index, p.total_parts) {
-                if total == 0 || total > 64 || idx >= total {
+                if idx >= total {
                     return Err(err("invalid snapshot pagination".into()));
                 }
             }

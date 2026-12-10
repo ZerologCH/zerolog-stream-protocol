@@ -1001,11 +1001,14 @@ function validatePayload(
         throw new ZspProtocolError("invalid_payload", "state.snapshot state must be object");
       }
       if (payload.part_index !== undefined) assertNonNegInt(payload.part_index, "part_index", 63, badInts);
-      if (payload.total_parts !== undefined) assertNonNegInt(payload.total_parts, "total_parts", 64, badInts);
+      if (payload.total_parts !== undefined) {
+        const tp = assertNonNegInt(payload.total_parts, "total_parts", 64, badInts);
+        if (tp < 1) throw new ZspProtocolError("invalid_payload", "total_parts must be >= 1");
+      }
       if (payload.part_index !== undefined && payload.total_parts !== undefined) {
         const pi = payload.part_index as number;
         const tp = payload.total_parts as number;
-        if (tp < 1 || pi >= tp) throw new ZspProtocolError("invalid_payload", "Invalid snapshot pagination");
+        if (pi >= tp) throw new ZspProtocolError("invalid_payload", "Invalid snapshot pagination");
       }
       if (payload.checksum_sha256 !== undefined && !isValidSha256Hex(payload.checksum_sha256)) {
         throw new ZspProtocolError("invalid_payload", "Invalid snapshot checksum_sha256");
