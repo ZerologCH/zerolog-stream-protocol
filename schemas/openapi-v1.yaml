@@ -1,0 +1,95 @@
+openapi: 3.1.0
+info:
+  title: ZeroLog Stream Protocol (ZSP) HTTP Transport & Control API
+  version: 0.1.0
+  license:
+    name: MIT
+    identifier: MIT
+paths:
+  /v1/stream:
+    post:
+      summary: Open an authenticated SSE ZSP stream (supports multiplexed subscription and POST negotiation)
+      parameters:
+        - name: traceparent
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hello]
+              properties:
+                hello:
+                  type: object
+                streams:
+                  type: array
+                  maxItems: 1024
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Unbuffered ZSP Server-Sent Events stream (Cache-Control private, no-store, no-transform; X-Accel-Buffering no)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: Authentication required or expired
+        '403':
+          description: Origin/CSRF or authorization policy blocked
+        '429':
+          description: Rate limited
+  /v1/control:
+    post:
+      summary: Send an authenticated ZSP control or HITL interaction event bound to (connection_id, connection_gen)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './zsp-v1.schema.json'
+      responses:
+        '200':
+          description: Control command acknowledged
+        '401':
+          description: Auth expired or revoked
+        '409':
+          description: Idempotency conflict or stale connection generation
+  /v1/auth/refresh:
+    post:
+      summary: In-band token refresh for an active SSE connection without dropping streams
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './zsp-v1.schema.json'
+      responses:
+        '200':
+          description: Auth refreshed in-place
+        '401':
+          description: Revoked or invalid refresh token
+  /healthz:
+    get:
+      summary: Liveness probe
+      responses:
+        '200':
+          description: Process alive
+  /readyz:
+    get:
+      summary: Drain-aware readiness probe (returns 503 immediately on SIGTERM/drain)
+      responses:
+        '200':
+          description: Ready to accept traffic
+        '503':
+          description: Draining or overloaded
+  /metrics:
+    get:
+      summary: Zero-retention Prometheus metrics (low-cardinality labels only, no PII/payloads)
+      responses:
+        '200':
+          description: Prometheus text exposition format

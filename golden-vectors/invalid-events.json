@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "description": "Normative invalid ZSP v1 Golden Vectors (including parser-differential, lane-partitioning, and payload-security negatives). Both Rust and TypeScript SDKs MUST reject every vector with the matching expected error tag.",
+  "vectors": [
+    {
+      "name": "unsupported_major_version",
+      "expected_error": "unsupported_version",
+      "raw_json": "{\"v\":2,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "float_version_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":1.0,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "float_ts_ms_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"ts_ms\":1e20,\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "lone_surrogate_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"\\ud800\"}}"
+    },
+    {
+      "name": "utf8_bom_prefix_rejected",
+      "expected_error": "malformed_json",
+      "raw_json": "\ufeff{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "numeric_seq_rejected",
+      "expected_error": "invalid_decimal_u64",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":1,\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "leading_zero_seq_rejected",
+      "expected_error": "invalid_decimal_u64",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"01\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "overflow_u64_seq_rejected",
+      "expected_error": "invalid_decimal_u64",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"18446744073709551616\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "negative_seq_rejected",
+      "expected_error": "invalid_decimal_u64",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"-1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "stream_event_zero_epoch_rejected",
+      "expected_error": "invalid_stream_epoch",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"0\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "stream_event_zero_seq_rejected",
+      "expected_error": "invalid_stream_seq",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"0\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "conn_lane_smuggled_text_delta_rejected",
+      "expected_error": "invalid_lane",
+      "raw_json": "{\"v\":1,\"stream_id\":\"_conn\",\"run_id\":\"_conn\",\"epoch\":\"0\",\"seq\":\"0\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"smuggled\"}}"
+    },
+    {
+      "name": "hello_on_non_conn_stream_rejected",
+      "expected_error": "invalid_lane",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"hello\",\"payload\":{\"versions\":[1],\"codecs\":[\"json\"]}}"
+    },
+    {
+      "name": "conn_frame_nonzero_epoch_rejected",
+      "expected_error": "invalid_lane",
+      "raw_json": "{\"v\":1,\"stream_id\":\"_conn\",\"run_id\":\"_conn\",\"epoch\":\"7\",\"seq\":\"0\",\"type\":\"heartbeat\",\"payload\":{}}"
+    },
+    {
+      "name": "missing_idempotency_key_on_control_cancel",
+      "expected_error": "missing_idempotency_key",
+      "raw_json": "{\"v\":1,\"stream_id\":\"_conn\",\"run_id\":\"r_1\",\"epoch\":\"0\",\"seq\":\"0\",\"type\":\"control.cancel\",\"payload\":{\"target_stream_id\":\"s_1\"}}"
+    },
+    {
+      "name": "missing_idempotency_key_on_interaction_response",
+      "expected_error": "missing_idempotency_key",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"0\",\"type\":\"interaction.response\",\"payload\":{\"interaction_id\":\"int_1\",\"interaction_nonce\":\"n1\",\"decision\":\"approve\"}}"
+    },
+    {
+      "name": "invalid_stream_id_chars",
+      "expected_error": "invalid_identifier",
+      "raw_json": "{\"v\":1,\"stream_id\":\"user@example.com/bad\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "invalid_control_cancel_target_id",
+      "expected_error": "invalid_identifier",
+      "raw_json": "{\"v\":1,\"stream_id\":\"_conn\",\"run_id\":\"r_1\",\"epoch\":\"0\",\"seq\":\"0\",\"type\":\"control.cancel\",\"idempotency_key\":\"k1\",\"payload\":{\"target_stream_id\":\"../../bad x\"}}"
+    },
+    {
+      "name": "invalid_error_class",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"error\",\"payload\":{\"code\":\"E_X\",\"class\":\"made_up_class\",\"retryable\":false,\"message\":\"nope\"}}"
+    },
+    {
+      "name": "contradictory_fatal_session_retryable_true",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"_conn\",\"run_id\":\"_conn\",\"epoch\":\"0\",\"seq\":\"0\",\"type\":\"error\",\"payload\":{\"code\":\"E_FATAL\",\"class\":\"fatal_session\",\"retryable\":true,\"message\":\"contradictory\"}}"
+    },
+    {
+      "name": "unknown_payload_field_on_text_delta",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\",\"evil\":1}}"
+    },
+    {
+      "name": "missing_required_media_ref_fields",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"media.ref\",\"payload\":{\"ref_id\":\"m1\",\"size_bytes\":10,\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}}"
+    },
+    {
+      "name": "invalid_state_patch_op",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"state.patch\",\"payload\":{\"ops\":[{\"op\":\"exec\",\"path\":\"/a\"}]}}"
+    },
+    {
+      "name": "negative_usage_cached_tokens",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"usage.update\",\"payload\":{\"kind\":\"final\",\"input_tokens\":10,\"output_tokens\":5,\"cached_input_tokens\":-1}}"
+    },
+    {
+      "name": "terminal_resize_out_of_bounds",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"terminal.resize\",\"payload\":{\"cols\":0,\"rows\":24}}"
+    },
+    {
+      "name": "invalid_traceparent_format",
+      "expected_error": "invalid_traceparent",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"traceparent\":\"not-a-trace\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "duplicate_json_key_rejected",
+      "expected_error": "duplicate_key",
+      "raw_json": "{\"v\":1,\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"hi\"}}"
+    },
+    {
+      "name": "nested_duplicate_json_key_rejected",
+      "expected_error": "duplicate_key",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"text.delta\",\"payload\":{\"message_id\":\"m_1\",\"text\":\"a\",\"text\":\"b\"}}"
+    },
+    {
+      "name": "invalid_usage_kind_rejected",
+      "expected_error": "invalid_payload",
+      "raw_json": "{\"v\":1,\"stream_id\":\"s_1\",\"run_id\":\"r_1\",\"epoch\":\"1\",\"seq\":\"1\",\"type\":\"usage.update\",\"payload\":{\"kind\":\"approx\",\"input_tokens\":1,\"output_tokens\":2}}"
+    }
+  ]
+}

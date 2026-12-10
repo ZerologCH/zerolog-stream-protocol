@@ -1,0 +1,24 @@
+[package]
+name = "zerolog-stream-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "ZeroLog Stream Protocol (ZSP) v1 normative types, bounded codecs, state machines, and conformance tooling."
+repository = "https://github.com/zerologch/zerolog-stream-protocol"
+keywords = ["ai-streaming", "llm", "agents", "sse", "websocket"]
+categories = ["network-programming", "encoding", "asynchronous"]
+
+[dependencies]
+bytes = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[dev-dependencies]
+proptest = "1.6"
+
+[[bin]]
+name = "zsp-conformance"
+path = "src/bin/zsp-conformance.rs"

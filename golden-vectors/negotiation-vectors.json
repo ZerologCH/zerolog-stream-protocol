@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "description": "Capability negotiation and sequence-tracking Golden Vectors for Rust and TypeScript SDKs.",
+  "negotiation": [
+    {
+      "name": "compatible_default",
+      "server": {
+        "versions": [1],
+        "codecs": ["json"],
+        "supported_features": ["paginated_resume", "in_band_auth_refresh", "terminal_coalescing"],
+        "max_frame_bytes": 65536,
+        "min_heartbeat_ms": 5000,
+        "max_heartbeat_ms": 60000
+      },
+      "client": {
+        "versions": [1],
+        "codecs": ["json"],
+        "required_features": ["paginated_resume"],
+        "optional_features": ["terminal_coalescing", "future_hint"],
+        "max_frame_bytes": 32768,
+        "heartbeat_ms": 10000,
+        "auth_refresh_mode": "in_band"
+      },
+      "expect": {
+        "ok": true,
+        "version": 1,
+        "codec": "json",
+        "max_frame_bytes": 32768,
+        "heartbeat_ms": 10000,
+        "auth_refresh_mode": "in_band",
+        "accepted_features": ["paginated_resume", "terminal_coalescing"]
+      }
+    },
+    {
+      "name": "reject_unknown_required_feature",
+      "server": {
+        "versions": [1],
+        "codecs": ["json"],
+        "supported_features": ["paginated_resume"],
+        "max_frame_bytes": 65536,
+        "min_heartbeat_ms": 5000,
+        "max_heartbeat_ms": 60000
+      },
+      "client": {
+        "versions": [1],
+        "codecs": ["json"],
+        "required_features": ["quantum_teleport"],
+        "optional_features": [],
+        "max_frame_bytes": 65536,
+        "heartbeat_ms": 10000
+      },
+      "expect": {
+        "ok": false,
+        "error_class": "policy_blocked"
+      }
+    },
+    {
+      "name": "reject_below_frame_floor_16kib",
+      "server": {
+        "versions": [1],
+        "codecs": ["json"],
+        "supported_features": [],
+        "max_frame_bytes": 65536,
+        "min_heartbeat_ms": 5000,
+        "max_heartbeat_ms": 60000
+      },
+      "client": {
+        "versions": [1],
+        "codecs": ["json"],
+        "required_features": [],
+        "optional_features": [],
+        "max_frame_bytes": 4096
+      },
+      "expect": {
+        "ok": false,
+        "error_class": "policy_blocked"
+      }
+    },
+    {
+      "name": "reject_incompatible_major_version",
+      "server": {
+        "versions": [1],
+        "codecs": ["json"],
+        "supported_features": [],
+        "max_frame_bytes": 65536,
+        "min_heartbeat_ms": 5000,
+        "max_heartbeat_ms": 60000
+      },
+      "client": {
+        "versions": [2],
+        "codecs": ["json"],
+        "required_features": [],
+        "optional_features": []
+      },
+      "expect": {
+        "ok": false,
+        "error_class": "fatal_session"
+      }
+    },
+    {
+      "name": "clamp_frame_bytes_to_server_cap",
+      "server": {
+        "versions": [1],
+        "codecs": ["json"],
+        "supported_features": [],
+        "max_frame_bytes": 65536,
+        "min_heartbeat_ms": 5000,
+        "max_heartbeat_ms": 60000
+      },
+      "client": {
+        "versions": [1],
+        "codecs": ["json"],
+        "required_features": [],
+        "optional_features": [],
+        "max_frame_bytes": 1048576
+      },
+      "expect": {
+        "ok": true,
+        "version": 1,
+        "codec": "json",
+        "max_frame_bytes": 65536,
+        "heartbeat_ms": 10000,
+        "auth_refresh_mode": "reconnect",
+        "accepted_features": []
+      }
+    }
+  ],
+  "sequencing": [
+    {
+      "name": "in_order_plus_duplicate_plus_unknown_optional_plus_gap",
+      "steps": [
+        { "stream_id": "s_1", "epoch": "1", "seq": "1", "type": "text.delta", "expect": "apply" },
+        { "stream_id": "s_1", "epoch": "1", "seq": "1", "type": "text.delta", "expect": "duplicate" },
+        { "stream_id": "s_1", "epoch": "1", "seq": "2", "type": "x_ext.hint", "expect": "apply_unknown_optional" },
+        { "stream_id": "s_1", "epoch": "1", "seq": "3", "type": "text.delta", "expect": "apply" },
+        { "stream_id": "s_1", "epoch": "1", "seq": "5", "type": "text.delta", "expect": "gap" }
+      ]
+    },
+    {
+      "name": "same_epoch_snapshot_recovery_and_live_tail",
+      "steps": [
+        { "stream_id": "s_snap", "epoch": "1", "seq": "1", "type": "text.delta", "expect": "apply" },
+        { "stream_id": "s_snap", "epoch": "1", "seq": "50", "type": "state.snapshot", "payload": { "snapshot_seq": "50", "state": {} }, "expect": "apply_snapshot" },
+        { "stream_id": "s_snap", "epoch": "1", "seq": "51", "type": "text.delta", "expect": "apply" }
+      ]
+    },
+    {
+      "name": "epoch_reset_rejects_stale_epoch_frames",
+      "steps": [
+        { "stream_id": "s_2", "epoch": "1", "seq": "1", "type": "text.delta", "expect": "apply" },
+        { "stream_id": "s_2", "epoch": "2", "seq": "1", "type": "stream.reset", "payload": { "previous_epoch": "1", "new_epoch": "2", "reason": "handover" }, "expect": "apply_reset" },
+        { "stream_id": "s_2", "epoch": "1", "seq": "2", "type": "text.delta", "expect": "stale_epoch" },
+        { "stream_id": "s_2", "epoch": "2", "seq": "2", "type": "text.delta", "expect": "apply" }
+      ]
+    }
+  ]
+}

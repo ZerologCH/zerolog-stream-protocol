@@ -1,0 +1,447 @@
+{
+  "schema_version": 1,
+  "description": "Normative valid ZSP v1 Golden Vectors. Both Rust and TypeScript SDKs MUST decode, validate, and canonically re-encode every vector with exact semantic and u64/BigInt fidelity.",
+  "vectors": [
+    {
+      "name": "hello_negotiation",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "_conn",
+        "epoch": "0",
+        "seq": "0",
+        "type": "hello",
+        "payload": {
+          "versions": [1],
+          "codecs": ["json"],
+          "required_features": ["paginated_resume", "in_band_auth_refresh"],
+          "optional_features": ["terminal_coalescing"],
+          "max_frame_bytes": 65536,
+          "heartbeat_ms": 10000,
+          "auth_refresh_mode": "in_band"
+        }
+      }
+    },
+    {
+      "name": "hello_ack",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "_conn",
+        "epoch": "0",
+        "seq": "0",
+        "type": "hello.ack",
+        "payload": {
+          "version": 1,
+          "codec": "json",
+          "accepted_features": ["paginated_resume", "in_band_auth_refresh", "terminal_coalescing"],
+          "max_frame_bytes": 65536,
+          "heartbeat_ms": 10000,
+          "auth_refresh_mode": "in_band",
+          "connection_id": "conn_9f2a",
+          "connection_gen": "1",
+          "auth_gen": "1",
+          "server_time_ms": 1796895600000,
+          "resume_supported": true
+        }
+      }
+    },
+    {
+      "name": "run_start_with_hierarchy_and_traceparent",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_child_42",
+        "run_id": "r_sub_7",
+        "root_run_id": "r_root_1",
+        "parent_stream_id": "s_root_1",
+        "agent_id": "ag_researcher",
+        "epoch": "1",
+        "seq": "1",
+        "type": "run.start",
+        "ts_ms": 1796895600000,
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "payload": {
+          "model": "synthetic-fast-v1",
+          "provider": "synthetic"
+        }
+      }
+    },
+    {
+      "name": "text_delta_unicode_and_u64_beyond_js_safe_int",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "9007199254740993",
+        "seq": "18446744073709551615",
+        "type": "text.delta",
+        "message_id": "m_1",
+        "payload": {
+          "message_id": "m_1",
+          "text": "Hallo 🌍 👨‍👩‍👧‍👦 مرحبا 日本語 cafe\u0301"
+        }
+      }
+    },
+    {
+      "name": "reasoning_summary_delta_opt_in",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "2",
+        "type": "reasoning.summary.delta",
+        "payload": {
+          "message_id": "m_1",
+          "text": "Checking bounds before parsing.",
+          "source": "opt_in_tag"
+        }
+      }
+    },
+    {
+      "name": "tool_lifecycle_args_delta",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "3",
+        "type": "tool.args.delta",
+        "tool_call_id": "tc_10",
+        "payload": {
+          "tool_call_id": "tc_10",
+          "delta": "{\"path\":\"/src/lib.rs\"}"
+        }
+      }
+    },
+    {
+      "name": "state_snapshot_chunked",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "50",
+        "type": "state.snapshot",
+        "payload": {
+          "snapshot_seq": "50",
+          "state": { "text": "checkpointed state" },
+          "part_index": 0,
+          "total_parts": 1,
+          "checksum_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    },
+    {
+      "name": "state_patch_rfc6902",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "4",
+        "type": "state.patch",
+        "payload": {
+          "base_seq": "3",
+          "ops": [
+            { "op": "replace", "path": "/step", "value": "verify" },
+            { "op": "add", "path": "/items/-", "value": { "id": 1 } }
+          ]
+        }
+      }
+    },
+    {
+      "name": "terminal_delta_coalesced",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_term_1",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "5",
+        "type": "terminal.delta",
+        "payload": {
+          "channel": "stdout",
+          "data": "Compiling zsp v0.1.0\r\n",
+          "coalesced": true
+        }
+      }
+    },
+    {
+      "name": "terminal_resize_valid",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_term_1",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "6",
+        "type": "terminal.resize",
+        "payload": {
+          "cols": 120,
+          "rows": 40
+        }
+      }
+    },
+    {
+      "name": "file_diff_event",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "6",
+        "type": "file.diff",
+        "payload": {
+          "path": "src/lib.rs",
+          "unified_diff": "@@ -1,1 +1,1 @@\n-old\n+new\n",
+          "truncated": false
+        }
+      }
+    },
+    {
+      "name": "media_ref_event",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "7",
+        "type": "media.ref",
+        "payload": {
+          "ref_id": "med_abc123",
+          "mime_type": "image/png",
+          "size_bytes": 1048576,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "expires_at_ms": 1796899200000
+        }
+      }
+    },
+    {
+      "name": "interaction_request_hitl_hardened",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "8",
+        "type": "interaction.request",
+        "payload": {
+          "interaction_id": "int_55",
+          "interaction_nonce": "nonce_55",
+          "kind": "approval",
+          "tool_name": "cargo_test",
+          "args_canonical": "{\"pkg\":\"zsp\"}",
+          "args_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rationale_untrusted": "Run conformance suite",
+          "prompt": "Approve tool cargo_test?",
+          "options": [
+            { "id": "approve", "label": "Approve" },
+            { "id": "deny", "label": "Deny" }
+          ],
+          "expires_in_ms": 120000,
+          "timeout_action": "deny"
+        }
+      }
+    },
+    {
+      "name": "interaction_response_with_idempotency",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "0",
+        "type": "interaction.response",
+        "idempotency_key": "idem_resp_55",
+        "payload": {
+          "interaction_id": "int_55",
+          "interaction_nonce": "nonce_55",
+          "decision": "approve",
+          "args_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "connection_id": "conn_9f2a",
+          "connection_gen": "1"
+        }
+      }
+    },
+    {
+      "name": "interaction_resolved_authoritative",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "9",
+        "type": "interaction.resolved",
+        "payload": {
+          "interaction_id": "int_55",
+          "outcome": "approved",
+          "source": "user",
+          "by_subject": "sub_user_1"
+        }
+      }
+    },
+    {
+      "name": "control_cancel_with_children",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "r_7",
+        "epoch": "0",
+        "seq": "0",
+        "type": "control.cancel",
+        "idempotency_key": "idem_cancel_1",
+        "payload": {
+          "target_stream_id": "s_42",
+          "cancel_children": true,
+          "reason": "user_requested",
+          "connection_id": "conn_9f2a",
+          "connection_gen": "1"
+        }
+      }
+    },
+    {
+      "name": "control_pause_with_control_seq",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "r_7",
+        "epoch": "0",
+        "seq": "0",
+        "type": "control.pause",
+        "idempotency_key": "idem_pause_1",
+        "payload": {
+          "target_stream_id": "s_42",
+          "control_seq": "1",
+          "connection_id": "conn_9f2a",
+          "connection_gen": "1"
+        }
+      }
+    },
+    {
+      "name": "control_abort_all",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "_conn",
+        "epoch": "0",
+        "seq": "0",
+        "type": "control.abort_all",
+        "idempotency_key": "idem_abort_all_1",
+        "payload": {
+          "root_run_id": "r_root_1",
+          "reason": "killswitch",
+          "connection_id": "conn_9f2a",
+          "connection_gen": "1"
+        }
+      }
+    },
+    {
+      "name": "usage_update_final",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "10",
+        "type": "usage.update",
+        "payload": {
+          "kind": "final",
+          "input_tokens": 1200,
+          "output_tokens": 450,
+          "cached_input_tokens": 800,
+          "cache_creation_tokens": 200,
+          "reasoning_tokens": 110
+        }
+      }
+    },
+    {
+      "name": "resume_request_paginated",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "_conn",
+        "epoch": "0",
+        "seq": "0",
+        "type": "resume.request",
+        "idempotency_key": "idem_res_p0",
+        "payload": {
+          "resume_token": "test_resume_placeholder_aaaaaaaa",
+          "page_index": 0,
+          "total_pages": 2,
+          "cursors": [
+            { "stream_id": "s_1", "epoch": "1", "last_seq": "42" },
+            { "stream_id": "s_2", "epoch": "3", "last_seq": "9007199254740995" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auth_challenge",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "_conn",
+        "epoch": "0",
+        "seq": "0",
+        "type": "auth.challenge",
+        "payload": {
+          "challenge_id": "ch_01",
+          "auth_gen": "1",
+          "expires_at_ms": 1796896000000,
+          "reason": "expiring_soon"
+        }
+      }
+    },
+    {
+      "name": "error_auth_revoked",
+      "envelope": {
+        "v": 1,
+        "stream_id": "_conn",
+        "run_id": "_conn",
+        "epoch": "0",
+        "seq": "0",
+        "type": "error",
+        "payload": {
+          "code": "ZSP_E_AUTH_REVOKED",
+          "class": "auth_revoked",
+          "retryable": false,
+          "message": "Session revoked.",
+          "scope": "session",
+          "reauth_required": true
+        }
+      }
+    },
+    {
+      "name": "error_gap_unrecoverable",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "11",
+        "type": "error",
+        "payload": {
+          "code": "ZSP_E_GAP_UNRECOVERABLE",
+          "class": "gap_unrecoverable",
+          "retryable": false,
+          "message": "Cursor predates bounded replay window.",
+          "retry_after_ms": null,
+          "scope": "stream"
+        }
+      }
+    },
+    {
+      "name": "unknown_optional_event_tolerated",
+      "envelope": {
+        "v": 1,
+        "stream_id": "s_42",
+        "run_id": "r_7",
+        "epoch": "1",
+        "seq": "12",
+        "type": "x_ext.telemetry_hint",
+        "payload": {
+          "custom_field": "ignored_safely"
+        }
+      }
+    }
+  ]
+}
