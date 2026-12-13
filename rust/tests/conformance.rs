@@ -2,9 +2,10 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::path::PathBuf;
 use zerolog_stream_protocol::{
-    decode_envelope_bytes, decode_envelope_str, encode_envelope, format_sse_frame, negotiate,
-    ApplyOutcome, ClientHello, DecimalU64, Envelope, LineFrameDecoder, ProtocolError,
-    ProtocolLimits, ServerCapabilities, SseFrameDecoder, StreamTracker,
+    decode_batch_bytes, decode_batch_str, decode_envelope_bytes, decode_envelope_str,
+    decode_frame_or_batch_bytes, decode_frame_or_batch_str, encode_batch, encode_envelope,
+    format_sse_frame, negotiate, ApplyOutcome, ClientHello, DecimalU64, Envelope, LineFrameDecoder,
+    ProtocolError, ProtocolLimits, ServerCapabilities, SseFrameDecoder, StreamTracker,
 };
 
 fn golden_dir() -> PathBuf {
@@ -393,4 +394,120 @@ proptest! {
         prop_assert_eq!(tracker.observe(&reset), ApplyOutcome::ApplyReset);
         prop_assert_eq!(tracker.cursor("s_prop"), Some((2, 1)));
     }
+}
+
+#[test]
+fn normative_batch_framing_roundtrip_and_limits() {
+    let limits = ProtocolLimits::default();
+    let mk_delta = |seq: u64, text: &str| Envelope {
+        v: 1,
+        stream_id: "s_batch".into(),
+        run_id: "r_batch".into(),
+        epoch: DecimalU64(1),
+        seq: DecimalU64(seq),
+        event_type: "text.delta".into(),
+        payload: serde_json::json!({"message_id": "m_1", "text": text}),
+        root_run_id: None,
+        parent_stream_id: None,
+        agent_id: None,
+        message_id: None,
+        tool_call_id: None,
+        ts_ms: None,
+        traceparent: None,
+        idempotency_key: None,
+    };
+
+    let batch = vec![
+        mk_delta(1, "hello {braces} and \"quotes\" \\\\ end"),
+        mk_delta(2, "second frame with emoji 🚀 and [brackets]"),
+        mk_delta(3, "third"),
+    ];
+    let bytes = encode_batch(&batch, limits).unwrap();
+    assert_eq!(decode_batch_bytes(&bytes, limits).unwrap(), batch);
+    let raw = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(decode_batch_str(raw, limits).unwrap(), batch);
+    assert_eq!(decode_frame_or_batch_str(raw, limits).unwrap(), batch);
+    assert_eq!(decode_frame_or_batch_bytes(&bytes, limits).unwrap(), batch);
+
+    // Single envelope fallback
+    let single = encode_envelope(&batch[0], limits).unwrap();
+    assert_eq!(
+        decode_frame_or_batch_bytes(&single, limits).unwrap(),
+        vec![batch[0].clone()]
+    );
+
+    // Empty batch rejected
+    assert_eq!(
+        encode_batch(&[], limits).unwrap_err().golden_tag(),
+        "invalid_payload"
+    );
+    assert_eq!(
+        decode_batch_str("[]", limits).unwrap_err().golden_tag(),
+        "invalid_payload"
+    );
+
+    // Exceeding max_batch_events rejected
+    let too_many: Vec<Envelope> = (1..=(limits.max_batch_events as u64 + 1))
+        .map(|i| mk_delta(i, "x"))
+        .collect();
+    assert_eq!(
+        encode_batch(&too_many, limits).unwrap_err().golden_tag(),
+        "invalid_payload"
+    );
+    let raw_too_many = format!(
+        "[{}]",
+        too_many
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(
+        decode_batch_str(&raw_too_many, limits)
+            .unwrap_err()
+            .golden_tag(),
+        "invalid_payload"
+    );
+
+    // Exceeding max_batch_bytes rejected
+    let tight = ProtocolLimits {
+        max_batch_bytes: 200,
+        ..limits
+    };
+    assert_eq!(
+        encode_batch(&batch, tight).unwrap_err().golden_tag(),
+        "frame_too_large"
+    );
+    assert_eq!(
+        decode_batch_str(raw, tight).unwrap_err().golden_tag(),
+        "frame_too_large"
+    );
+
+    // Poisoned inner element (duplicate key) rejected with exact tag
+    let poisoned = format!(
+        "[{},{{\"v\":1,\"v\":1,\"stream_id\":\"s_batch\",\"run_id\":\"r_batch\",\"epoch\":\"1\",\"seq\":\"2\",\"type\":\"text.delta\",\"payload\":{{\"message_id\":\"m_1\",\"text\":\"bad\"}}}}]",
+        serde_json::to_string(&batch[0]).unwrap()
+    );
+    assert_eq!(
+        decode_batch_str(&poisoned, limits)
+            .unwrap_err()
+            .golden_tag(),
+        "duplicate_key"
+    );
+
+    // BOM and trailing characters rejected
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(&bytes);
+    assert_eq!(
+        decode_frame_or_batch_bytes(&with_bom, limits)
+            .unwrap_err()
+            .golden_tag(),
+        "malformed_json"
+    );
+    assert_eq!(
+        decode_batch_str(&format!("{raw} trailing"), limits)
+            .unwrap_err()
+            .golden_tag(),
+        "malformed_json"
+    );
 }

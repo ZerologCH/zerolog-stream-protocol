@@ -10,8 +10,13 @@ import {
   StreamTracker,
   U64_MAX,
   ZspProtocolError,
+  decodeBatchBytes,
+  decodeBatchStr,
   decodeEnvelopeBytes,
   decodeEnvelopeStr,
+  decodeFrameOrBatchBytes,
+  decodeFrameOrBatchStr,
+  encodeBatch,
   encodeEnvelope,
   formatSseFrame,
   negotiate,
@@ -328,4 +333,95 @@ test("decodeEnvelopeStr sustains high throughput (< 25 us/frame) with strict pre
     DEFAULT_LIMITS,
   );
   assert.equal(freeform.type, "state.snapshot");
+});
+
+test("normative ZSP batch framing roundtrip, fallback, and strict rejection parity", () => {
+  const mkDelta = (seq: number, text: string): Envelope => ({
+    v: 1,
+    stream_id: "s_batch",
+    run_id: "r_batch",
+    epoch: "1",
+    seq: String(seq),
+    type: "text.delta",
+    payload: { message_id: "m_1", text },
+  });
+
+  const batch = [
+    mkDelta(1, "hello {braces} and \"quotes\" \\\\ end"),
+    mkDelta(2, "second frame with emoji 🚀 and [brackets]"),
+    mkDelta(3, "third"),
+  ];
+  const wireBytes = encodeBatch(batch, DEFAULT_LIMITS);
+  const decodedBytes = decodeBatchBytes(wireBytes, DEFAULT_LIMITS);
+  assert.deepEqual(decodedBytes, batch);
+
+  const wireStr = new TextDecoder().decode(wireBytes);
+  assert.deepEqual(decodeBatchStr(wireStr, DEFAULT_LIMITS), batch);
+  assert.deepEqual(decodeFrameOrBatchStr(wireStr, DEFAULT_LIMITS), batch);
+  assert.deepEqual(decodeFrameOrBatchBytes(wireBytes, DEFAULT_LIMITS), batch);
+
+  // Single envelope fallback through decodeFrameOrBatch*
+  const first = batch[0]!;
+  const singleBytes = encodeEnvelope(first, DEFAULT_LIMITS);
+  assert.deepEqual(decodeFrameOrBatchBytes(singleBytes, DEFAULT_LIMITS), [first]);
+  assert.deepEqual(
+    decodeFrameOrBatchStr(new TextDecoder().decode(singleBytes), DEFAULT_LIMITS),
+    [first],
+  );
+
+  // Empty batch rejected on encode and decode
+  assert.throws(
+    () => encodeBatch([], DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "invalid_payload",
+  );
+  assert.throws(
+    () => decodeBatchStr("[]", DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "invalid_payload",
+  );
+
+  // Exceeding maxBatchEvents rejected on encode and decode
+  const tooMany = Array.from({ length: DEFAULT_LIMITS.maxBatchEvents + 1 }, (_, i) =>
+    mkDelta(i + 1, "x"),
+  );
+  assert.throws(
+    () => encodeBatch(tooMany, DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "invalid_payload",
+  );
+  const rawTooMany = `[${tooMany.map((e) => JSON.stringify(e)).join(",")}]`;
+  assert.throws(
+    () => decodeBatchStr(rawTooMany, DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "invalid_payload",
+  );
+
+  // Exceeding maxBatchBytes rejected
+  const tightLimits = { ...DEFAULT_LIMITS, maxBatchBytes: 200 };
+  assert.throws(
+    () => encodeBatch(batch, tightLimits),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "frame_too_large",
+  );
+  assert.throws(
+    () => decodeBatchStr(wireStr, tightLimits),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "frame_too_large",
+  );
+
+  // Poisoned inner element (duplicate key) rejected with exact tag
+  const poisoned = `[${JSON.stringify(batch[0])},{"v":1,"v":1,"stream_id":"s_batch","run_id":"r_batch","epoch":"1","seq":"2","type":"text.delta","payload":{"message_id":"m_1","text":"bad"}}]`;
+  assert.throws(
+    () => decodeBatchStr(poisoned, DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "duplicate_key",
+  );
+
+  // BOM and trailing characters rejected
+  assert.throws(
+    () => decodeFrameOrBatchStr(`\uFEFF${wireStr}`, DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "malformed_json",
+  );
+  assert.throws(
+    () => decodeBatchStr(`${wireStr} trailing`, DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "malformed_json",
+  );
+  assert.throws(
+    () => decodeBatchStr(`[${JSON.stringify(batch[0])},]`, DEFAULT_LIMITS),
+    (e: unknown) => e instanceof ZspProtocolError && e.tag === "malformed_json",
+  );
 });

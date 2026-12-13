@@ -22,6 +22,7 @@ pub use types::{
     UsagePayload,
 };
 pub use validate::{
-    decode_envelope_bytes, decode_envelope_str, encode_envelope, prescan_json, validate_envelope,
-    ProtocolError,
+    decode_batch_bytes, decode_batch_str, decode_envelope_bytes, decode_envelope_str,
+    decode_frame_or_batch_bytes, decode_frame_or_batch_str, encode_batch, encode_envelope,
+    prescan_json, validate_envelope, ProtocolError,
 };

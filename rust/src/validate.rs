@@ -923,3 +923,241 @@ pub fn encode_envelope(env: &Envelope, limits: ProtocolLimits) -> Result<Vec<u8>
     }
     Ok(bytes)
 }
+
+/// Encodes `1..=limits.max_batch_events` validated envelopes into a compact JSON array batch
+/// frame bounded by `limits.max_batch_bytes`. Every envelope is validated and frame-capped.
+pub fn encode_batch(
+    envelopes: &[Envelope],
+    limits: ProtocolLimits,
+) -> Result<Vec<u8>, ProtocolError> {
+    if envelopes.is_empty() || envelopes.len() > limits.max_batch_events {
+        return Err(ProtocolError::InvalidPayload {
+            event_type: "batch".into(),
+            detail: format!(
+                "batch size {} must be in 1..={}",
+                envelopes.len(),
+                limits.max_batch_events
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(
+        envelopes
+            .len()
+            .saturating_mul(256)
+            .min(limits.max_batch_bytes),
+    );
+    out.push(b'[');
+    for (idx, env) in envelopes.iter().enumerate() {
+        let item = encode_envelope(env, limits)?;
+        let extra = if idx > 0 { 1 } else { 0 };
+        let projected = out.len() + extra + item.len() + 1; // +1 for closing ']'
+        if projected > limits.max_batch_bytes {
+            return Err(ProtocolError::FrameTooLarge {
+                len: projected,
+                max: limits.max_batch_bytes,
+            });
+        }
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&item);
+    }
+    out.push(b']');
+    Ok(out)
+}
+
+fn split_batch_slices(raw: &str, limits: ProtocolLimits) -> Result<Vec<&str>, ProtocolError> {
+    if raw.len() > limits.max_batch_bytes {
+        return Err(ProtocolError::FrameTooLarge {
+            len: raw.len(),
+            max: limits.max_batch_bytes,
+        });
+    }
+    let b = raw.as_bytes();
+    if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(ProtocolError::MalformedJson(
+            "UTF-8 BOM is forbidden".into(),
+        ));
+    }
+    let n = b.len();
+    let mut i = 0usize;
+    let skip_ws = |pos: &mut usize| {
+        while *pos < n && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+            *pos += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if i >= n || b[i] != b'[' {
+        return Err(ProtocolError::MalformedJson(
+            "Batch frame must be a JSON array".into(),
+        ));
+    }
+    i += 1;
+    skip_ws(&mut i);
+    if i < n && b[i] == b']' {
+        return Err(ProtocolError::InvalidPayload {
+            event_type: "batch".into(),
+            detail: "batch must contain at least 1 envelope".into(),
+        });
+    }
+
+    let mut items = Vec::new();
+    while i < n {
+        skip_ws(&mut i);
+        if i >= n || b[i] != b'{' {
+            return Err(ProtocolError::MalformedJson(
+                "Batch elements must be JSON objects".into(),
+            ));
+        }
+        if items.len() >= limits.max_batch_events {
+            return Err(ProtocolError::InvalidPayload {
+                event_type: "batch".into(),
+                detail: format!(
+                    "batch exceeds max_batch_events ({})",
+                    limits.max_batch_events
+                ),
+            });
+        }
+        let start = i;
+        let mut obj_depth = 0usize;
+        let mut in_str = false;
+        let mut closed = false;
+        while i < n {
+            let c = b[i];
+            if in_str {
+                if c == b'\\' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+            } else {
+                match c {
+                    b'"' => in_str = true,
+                    b'{' => obj_depth += 1,
+                    b'}' => {
+                        obj_depth -= 1;
+                        if obj_depth == 0 {
+                            i += 1;
+                            items.push(&raw[start..i]);
+                            closed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        if !closed {
+            return Err(ProtocolError::MalformedJson(
+                "Unterminated object in batch frame".into(),
+            ));
+        }
+        skip_ws(&mut i);
+        if i >= n {
+            return Err(ProtocolError::MalformedJson(
+                "Unterminated batch array".into(),
+            ));
+        }
+        match b[i] {
+            b',' => {
+                i += 1;
+                continue;
+            }
+            b']' => {
+                i += 1;
+                skip_ws(&mut i);
+                if i < n {
+                    return Err(ProtocolError::MalformedJson(
+                        "Trailing characters after batch array".into(),
+                    ));
+                }
+                return Ok(items);
+            }
+            _ => {
+                return Err(ProtocolError::MalformedJson(
+                    "Expected ',' or ']' in batch array".into(),
+                ));
+            }
+        }
+    }
+    Err(ProtocolError::MalformedJson(
+        "Unterminated batch array".into(),
+    ))
+}
+
+/// Decodes and strictly validates every envelope inside a normative ZSP JSON batch array string.
+pub fn decode_batch_str(raw: &str, limits: ProtocolLimits) -> Result<Vec<Envelope>, ProtocolError> {
+    let slices = split_batch_slices(raw, limits)?;
+    let mut out = Vec::with_capacity(slices.len());
+    for s in slices {
+        out.push(decode_envelope_str(s, limits)?);
+    }
+    Ok(out)
+}
+
+/// Decodes and strictly validates every envelope inside a normative ZSP UTF-8 batch byte buffer.
+pub fn decode_batch_bytes(
+    raw: &[u8],
+    limits: ProtocolLimits,
+) -> Result<Vec<Envelope>, ProtocolError> {
+    if raw.len() > limits.max_batch_bytes {
+        return Err(ProtocolError::FrameTooLarge {
+            len: raw.len(),
+            max: limits.max_batch_bytes,
+        });
+    }
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(ProtocolError::MalformedJson(
+            "UTF-8 BOM is forbidden".into(),
+        ));
+    }
+    let s = std::str::from_utf8(raw).map_err(|_| ProtocolError::InvalidUtf8)?;
+    decode_batch_str(s, limits)
+}
+
+/// Decodes either a single ZSP envelope object or a ZSP batch array from a JSON string.
+pub fn decode_frame_or_batch_str(
+    raw: &str,
+    limits: ProtocolLimits,
+) -> Result<Vec<Envelope>, ProtocolError> {
+    let b = raw.as_bytes();
+    if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(ProtocolError::MalformedJson(
+            "UTF-8 BOM is forbidden".into(),
+        ));
+    }
+    if let Some(&first) = b
+        .iter()
+        .find(|&&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        if first == b'[' {
+            return decode_batch_str(raw, limits);
+        }
+    }
+    Ok(vec![decode_envelope_str(raw, limits)?])
+}
+
+/// Decodes either a single ZSP envelope object or a ZSP batch array from UTF-8 bytes.
+pub fn decode_frame_or_batch_bytes(
+    raw: &[u8],
+    limits: ProtocolLimits,
+) -> Result<Vec<Envelope>, ProtocolError> {
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(ProtocolError::MalformedJson(
+            "UTF-8 BOM is forbidden".into(),
+        ));
+    }
+    if let Some(&first) = raw
+        .iter()
+        .find(|&&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        if first == b'[' {
+            return decode_batch_bytes(raw, limits);
+        }
+    }
+    Ok(vec![decode_envelope_bytes(raw, limits)?])
+}

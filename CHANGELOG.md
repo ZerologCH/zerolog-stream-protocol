@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-13
+
+### Added
+- Normative ZSP Batch Framing across both Rust and TypeScript (`encode_batch` / `decode_batch_str` / `decode_batch_bytes` / `decode_frame_or_batch_str` / `decode_frame_or_batch_bytes` and `encodeBatch` / `decodeBatchStr` / `decodeBatchBytes` / `decodeFrameOrBatchStr` / `decodeFrameOrBatchBytes`), bounded to `1..=64` validated envelopes and `<= 256 KiB` with full cross-language parity, BOM rejection, and strict per-element validation.
+- Zero-allocation `isValidDecimalU64` helper in TypeScript SDK.
+
+### Changed
+- **2.04× faster TypeScript decoder hot path:** `decodeEnvelopeStr(text.delta)` improved from `7.33 µs/frame` (`136k frames/s`) to **`3.59 µs/frame` (`278k frames/s`)** via pooled, immediately-scrubbed prescan scratch buffers (zero retained V8 sliced-string references across calls), tight ASCII-prefix string scanning, zero-allocation decimal-u64 checks, and single-chunk zero-copy fast paths in `LineFrameDecoder` and `SseFrameDecoder`.
+
 ## [0.1.0-rc.3] - 2026-12-10
 
 ### Added

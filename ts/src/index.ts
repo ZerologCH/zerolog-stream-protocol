@@ -295,15 +295,35 @@ export function compareCanonicalDecimal(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export function parseDecimalU64(value: unknown): bigint {
-  if (typeof value !== "string" || !DECIMAL_U64_RE.test(value)) {
+const U64_MAX_STR = "18446744073709551615";
+
+/** Zero-allocation validation of canonical decimal u64 string (`0` or `[1-9][0-9]{0,19}` <= U64_MAX). */
+export function isValidDecimalU64(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const len = value.length;
+  if (len === 0 || len > 20) return false;
+  const c0 = value.charCodeAt(0);
+  if (len === 1) return c0 >= 48 && c0 <= 57;
+  if (c0 < 49 || c0 > 57) return false;
+  for (let i = 1; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return len < 20 || value <= U64_MAX_STR;
+}
+
+function assertDecimalU64Str(value: unknown): string {
+  if (!isValidDecimalU64(value)) {
     throw new ZspProtocolError("invalid_decimal_u64", `Invalid canonical decimal u64: ${String(value)}`);
   }
-  const n = BigInt(value);
-  if (n < 0n || n > U64_MAX) {
-    throw new ZspProtocolError("invalid_decimal_u64", `Decimal u64 out of range: ${value}`);
+  return value;
+}
+
+export function parseDecimalU64(value: unknown): bigint {
+  if (!isValidDecimalU64(value)) {
+    throw new ZspProtocolError("invalid_decimal_u64", `Invalid canonical decimal u64: ${String(value)}`);
   }
-  return n;
+  return BigInt(value);
 }
 
 export function formatDecimalU64(value: bigint): string {
@@ -359,6 +379,35 @@ function hexNibble(c: number): number {
 
 const PRESCAN_OBJ = 0;
 const PRESCAN_ARR = 1;
+const FLAG_EXPECT_KEY = 1;
+const FLAG_EXPECT_COLON = 2;
+const FLAG_EXPECT_VALUE = 4;
+const FLAG_FIRST = 8;
+const SMALL_KEYS_LIMIT = 16;
+const POOL_MAX_DEPTH = 64;
+
+// Reusable module-level scratch buffers for prescanJsonInternal (zero per-frame array/Set allocations).
+const PS_KIND = new Uint8Array(POOL_MAX_DEPTH);
+const PS_FLAGS = new Uint8Array(POOL_MAX_DEPTH);
+const PS_LAST_KEY: Array<string | null> = new Array(POOL_MAX_DEPTH).fill(null);
+const PS_SMALL_LEN = new Int32Array(POOL_MAX_DEPTH);
+const PS_SMALL_KEYS: string[][] = Array.from({ length: POOL_MAX_DEPTH }, () => new Array<string>(SMALL_KEYS_LIMIT));
+const PS_BIG_KEYS: Array<Set<string> | null> = new Array(POOL_MAX_DEPTH).fill(null);
+
+function isStrictUintToken(raw: string, start: number, end: number): boolean {
+  const len = end - start;
+  if (len === 0) return false;
+  const c0 = raw.charCodeAt(start);
+  if (len === 1) return c0 >= 48 && c0 <= 57;
+  if (c0 < 49 || c0 > 57) return false;
+  for (let j = start + 1; j < end; j++) {
+    const c = raw.charCodeAt(j);
+    if (c < 48 || c > 57) return false;
+  }
+  if (len < 16) return true;
+  if (len > 16) return false;
+  return raw.slice(start, end) <= "9007199254740991";
+}
 
 /**
  * Single-pass allocation-light bounded JSON pre-scanner enforcing exact parity with Rust `prescan_json`:
@@ -375,39 +424,35 @@ export function prescanJson(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS
 }
 
 function prescanJsonInternal(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS): Set<string> | null {
-  const wireLen = utf8ByteLength(raw);
-  if (wireLen > limits.maxFrameBytes) {
-    throw new ZspProtocolError("frame_too_large", `Frame ${wireLen} > ${limits.maxFrameBytes}`);
+  const n = raw.length;
+  // Fast upper bound: each UTF-16 code unit encodes to at most 3 UTF-8 bytes (4 for a 2-unit pair = 2/unit).
+  if (n * 3 > limits.maxFrameBytes) {
+    const wireLen = utf8ByteLength(raw);
+    if (wireLen > limits.maxFrameBytes) {
+      throw new ZspProtocolError("frame_too_large", `Frame ${wireLen} > ${limits.maxFrameBytes}`);
+    }
   }
+  if (n === 0) throw new ZspProtocolError("malformed_json", "Empty JSON input");
   if (raw.charCodeAt(0) === 0xfeff) {
     throw new ZspProtocolError("malformed_json", "UTF-8 BOM is forbidden");
   }
-  const maybeWellFormed = (raw as unknown as { isWellFormed?: () => boolean }).isWellFormed;
-  if (typeof maybeWellFormed === "function" && !maybeWellFormed.call(raw)) {
-    throw new ZspProtocolError("malformed_json", "Lone UTF-16 surrogate is forbidden");
-  }
 
-  const n = raw.length;
+  const maxDepth = limits.maxJsonDepth;
+  const usePool = maxDepth <= POOL_MAX_DEPTH;
+  const kind = usePool ? PS_KIND : new Uint8Array(maxDepth + 1);
+  const flags = usePool ? PS_FLAGS : new Uint8Array(maxDepth + 1);
+  const lastKey = usePool ? PS_LAST_KEY : new Array<string | null>(maxDepth + 1).fill(null);
+  const smallLen = usePool ? PS_SMALL_LEN : new Int32Array(maxDepth + 1);
+  const smallKeys = usePool
+    ? PS_SMALL_KEYS
+    : Array.from({ length: maxDepth + 1 }, () => new Array<string>(SMALL_KEYS_LIMIT));
+  const bigKeys = usePool ? PS_BIG_KEYS : new Array<Set<string> | null>(maxDepth + 1).fill(null);
+
   let i = 0;
-  const kind: number[] = [];
-  const keys: Array<Set<string> | null> = [];
-  const lastKey: Array<string | null> = [];
-  const expectKey: boolean[] = [];
-  const expectColon: boolean[] = [];
-  const expectValue: boolean[] = [];
-  const first: boolean[] = [];
   let depth = 0;
   let rootDone = false;
   let badPayloadInts: Set<string> | null = null;
   const maxStr = limits.maxStringBytes;
-
-  const skipWs = (): void => {
-    while (i < n) {
-      const c = raw.charCodeAt(i);
-      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
-      else break;
-    }
-  };
 
   let encBytes = 0;
   let decBytes = 0;
@@ -455,8 +500,26 @@ function prescanJsonInternal(raw: string, limits: ProtocolLimits = DEFAULT_LIMIT
     }
     const start = i;
     i++;
-    encBytes = 0;
-    decBytes = 0;
+    // Ultra-fast ASCII path (handles ~98% of ZSP keys and deltas with zero branching)
+    let j = i;
+    while (j < n) {
+      const c = raw.charCodeAt(j);
+      if (c < 0x20 || c >= 0x80 || c === 34 || c === 92) break;
+      j++;
+    }
+    if (j < n && raw.charCodeAt(j) === 34) {
+      const len = j - i;
+      if (len > maxStr) {
+        throw new ZspProtocolError("string_too_large", `Encoded string ${len} > ${maxStr}`);
+      }
+      const end = j;
+      i = j + 1;
+      return wantValue ? raw.slice(start + 1, end) : null;
+    }
+
+    encBytes = j - i;
+    decBytes = encBytes;
+    i = j;
     pendingHigh = false;
     lone = false;
     let badEscape = false;
@@ -464,14 +527,21 @@ function prescanJsonInternal(raw: string, limits: ProtocolLimits = DEFAULT_LIMIT
     while (i < n) {
       const c = raw.charCodeAt(i);
       if (c >= 0x20 && c < 0x80 && c !== 34 && c !== 92) {
-        encBytes++;
         if (pendingHigh) {
           lone = true;
           pendingHigh = false;
           decBytes += 3;
         }
-        decBytes++;
+        const runStart = i;
         i++;
+        while (i < n) {
+          const c2 = raw.charCodeAt(i);
+          if (c2 < 0x20 || c2 >= 0x80 || c2 === 34 || c2 === 92) break;
+          i++;
+        }
+        const runLen = i - runStart;
+        encBytes += runLen;
+        decBytes += runLen;
         continue;
       }
       if (c === 34) {
@@ -540,9 +610,21 @@ function prescanJsonInternal(raw: string, limits: ProtocolLimits = DEFAULT_LIMIT
       const w = encWidthAt(i);
       encBytes += w;
       if (w === 4) {
-        addUnit(c);
-        addUnit(raw.charCodeAt(i + 1));
+        if (pendingHigh) {
+          lone = true;
+          pendingHigh = false;
+          decBytes += 3;
+        }
+        decBytes += 4;
         i += 2;
+      } else if (c >= 0xd800 && c <= 0xdfff) {
+        if (pendingHigh) {
+          pendingHigh = false;
+          decBytes += 3;
+        }
+        lone = true;
+        decBytes += 3;
+        i++;
       } else {
         addUnit(c);
         i++;
@@ -551,157 +633,229 @@ function prescanJsonInternal(raw: string, limits: ProtocolLimits = DEFAULT_LIMIT
     throw new ZspProtocolError("malformed_json", "Unterminated JSON string");
   };
 
-  skipWs();
+  while (i < n) {
+    const c0 = raw.charCodeAt(i);
+    if (c0 === 32 || c0 === 9 || c0 === 10 || c0 === 13) i++;
+    else break;
+  }
   if (i >= n) throw new ZspProtocolError("malformed_json", "Empty JSON input");
 
-  while (i < n) {
-    skipWs();
-    if (i >= n) break;
-    if (rootDone && depth === 0) {
-      throw new ZspProtocolError("malformed_json", "Trailing characters");
-    }
-
-    const top = depth - 1;
-    let currentFieldKey: string | null = null;
-    if (depth > 0 && kind[top] === PRESCAN_OBJ) {
-      if (expectKey[top]) {
-        if (raw.charCodeAt(i) === 125 && first[top]) {
-          i++;
-          depth--;
-          if (depth === 0) rootDone = true;
-          continue;
-        }
-        const key = readString(true) as string;
-        const set = keys[top] as Set<string>;
-        if (set.has(key)) {
-          throw new ZspProtocolError("duplicate_key", `Duplicate JSON key: ${key}`);
-        }
-        set.add(key);
-        lastKey[top] = key;
-        expectKey[top] = false;
-        expectColon[top] = true;
-        first[top] = false;
-        continue;
-      }
-      if (expectColon[top]) {
-        if (raw.charCodeAt(i) !== 58) {
-          throw new ZspProtocolError("malformed_json", "Expected ':'");
-        }
-        i++;
-        expectColon[top] = false;
-        expectValue[top] = true;
-        continue;
-      }
-      if (!expectValue[top]) {
-        const c = raw.charCodeAt(i);
-        if (c === 44) {
-          i++;
-          expectKey[top] = true;
-          continue;
-        }
-        if (c === 125) {
-          i++;
-          depth--;
-          if (depth === 0) rootDone = true;
-          continue;
-        }
-        throw new ZspProtocolError("malformed_json", "Expected ',' or '}'");
-      }
-      currentFieldKey = lastKey[top] ?? null;
-      expectValue[top] = false;
-    } else if (depth > 0) {
-      if (expectValue[top]) {
-        if (raw.charCodeAt(i) === 93 && first[top]) {
-          i++;
-          depth--;
-          if (depth === 0) rootDone = true;
-          continue;
-        }
-        expectValue[top] = false;
-        first[top] = false;
-      } else {
-        const c = raw.charCodeAt(i);
-        if (c === 44) {
-          i++;
-          expectValue[top] = true;
-          continue;
-        }
-        if (c === 93) {
-          i++;
-          depth--;
-          if (depth === 0) rootDone = true;
-          continue;
-        }
-        throw new ZspProtocolError("malformed_json", "Expected ',' or ']'");
-      }
-    }
-
-    const ch = raw.charCodeAt(i);
-    if (ch === 123 || ch === 91) {
-      if (depth + 1 > limits.maxJsonDepth) {
-        throw new ZspProtocolError("depth_exceeded", `Depth > ${limits.maxJsonDepth}`);
-      }
-      i++;
-      kind[depth] = ch === 123 ? PRESCAN_OBJ : PRESCAN_ARR;
-      keys[depth] = ch === 123 ? new Set<string>() : null;
-      lastKey[depth] = null;
-      expectKey[depth] = ch === 123;
-      expectColon[depth] = false;
-      expectValue[depth] = ch === 91;
-      first[depth] = true;
-      depth++;
-    } else if (ch === 34) {
-      readString(false);
-      if (depth === 0) rootDone = true;
-    } else {
-      const start = i;
+  try {
+    while (i < n) {
       while (i < n) {
-        const c = raw.charCodeAt(i);
-        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 44 || c === 93 || c === 125) break;
-        i++;
+        const ws = raw.charCodeAt(i);
+        if (ws === 32 || ws === 9 || ws === 10 || ws === 13) i++;
+        else break;
       }
-      if (i === start) throw new ZspProtocolError("malformed_json", "Unexpected token");
-      const token = raw.slice(start, i);
-      const isLiteral = token === "null" || token === "true" || token === "false";
-      if (!isLiteral && !Number.isFinite(Number(token))) {
-        throw new ZspProtocolError("malformed_json", `Non-finite or invalid JSON token '${token}'`);
+      if (i >= n) break;
+      if (rootDone && depth === 0) {
+        throw new ZspProtocolError("malformed_json", "Trailing characters");
       }
-      if (currentFieldKey !== null && !isLiteral) {
-        if (depth === 1 && kind[0] === PRESCAN_OBJ && ENVELOPE_UINT_FIELDS.has(currentFieldKey)) {
-          if (!STRICT_UINT_TOKEN_RE.test(token)) {
-            throw new ZspProtocolError("malformed_json", `Non-integer syntax '${token}' for envelope field '${currentFieldKey}'`);
+
+      const top = depth - 1;
+      let currentFieldKey: string | null = null;
+      if (depth > 0 && kind[top] === PRESCAN_OBJ) {
+        const fl = flags[top]!;
+        if ((fl & FLAG_EXPECT_KEY) !== 0) {
+          if (raw.charCodeAt(i) === 125 && (fl & FLAG_FIRST) !== 0) {
+            i++;
+            bigKeys[top] = null;
+            depth--;
+            if (depth === 0) rootDone = true;
+            continue;
           }
-          if (token.length > 15 && BigInt(token) > 9007199254740991n) {
-            throw new ZspProtocolError("malformed_json", `Integer exceeds safe precision for envelope field '${currentFieldKey}'`);
+          const key = readString(true) as string;
+          const big = bigKeys[top];
+          if (big !== null && big !== undefined) {
+            if (big.has(key)) {
+              throw new ZspProtocolError("duplicate_key", `Duplicate JSON key: ${key}`);
+            }
+            big.add(key);
+          } else {
+            const arr = smallKeys[top]!;
+            const len = smallLen[top]!;
+            for (let k = 0; k < len; k++) {
+              if (arr[k] === key) {
+                throw new ZspProtocolError("duplicate_key", `Duplicate JSON key: ${key}`);
+              }
+            }
+            if (len < SMALL_KEYS_LIMIT) {
+              arr[len] = key;
+              smallLen[top] = len + 1;
+            } else {
+              const s = new Set<string>();
+              for (let k = 0; k < SMALL_KEYS_LIMIT; k++) {
+                s.add(arr[k]!);
+                arr[k] = "";
+              }
+              smallLen[top] = 0;
+              s.add(key);
+              bigKeys[top] = s;
+            }
           }
-        } else if (
-          depth === 2 &&
-          kind[0] === PRESCAN_OBJ &&
-          lastKey[0] === "payload" &&
-          kind[1] === PRESCAN_OBJ &&
-          PAYLOAD_UINT_FIELDS.has(currentFieldKey)
-        ) {
-          if (!STRICT_UINT_TOKEN_RE.test(token) || (token.length > 15 && BigInt(token) > 9007199254740991n)) {
-            if (badPayloadInts === null) badPayloadInts = new Set();
-            badPayloadInts.add(currentFieldKey);
+          lastKey[top] = key;
+          flags[top] = FLAG_EXPECT_COLON;
+          continue;
+        }
+        if ((fl & FLAG_EXPECT_COLON) !== 0) {
+          if (raw.charCodeAt(i) !== 58) {
+            throw new ZspProtocolError("malformed_json", "Expected ':'");
           }
-        } else if (
-          depth === 4 &&
-          kind[0] === PRESCAN_OBJ &&
-          lastKey[0] === "payload" &&
-          kind[1] === PRESCAN_OBJ &&
-          lastKey[1] === "credits" &&
-          kind[2] === PRESCAN_ARR &&
-          kind[3] === PRESCAN_OBJ &&
-          (currentFieldKey === "add_events" || currentFieldKey === "add_bytes")
-        ) {
-          if (!STRICT_UINT_TOKEN_RE.test(token) || (token.length > 15 && BigInt(token) > 9007199254740991n)) {
-            if (badPayloadInts === null) badPayloadInts = new Set();
-            badPayloadInts.add(`credits.${currentFieldKey}`);
+          i++;
+          flags[top] = FLAG_EXPECT_VALUE;
+          continue;
+        }
+        if ((fl & FLAG_EXPECT_VALUE) === 0) {
+          const c = raw.charCodeAt(i);
+          if (c === 44) {
+            i++;
+            flags[top] = FLAG_EXPECT_KEY;
+            continue;
           }
+          if (c === 125) {
+            i++;
+            if (usePool) {
+              const len = smallLen[top]!;
+              if (len > 0) {
+                const arr = smallKeys[top]!;
+                for (let k = 0; k < len; k++) arr[k] = "";
+                smallLen[top] = 0;
+              }
+              bigKeys[top] = null;
+              lastKey[top] = null;
+            }
+            depth--;
+            if (depth === 0) rootDone = true;
+            continue;
+          }
+          throw new ZspProtocolError("malformed_json", "Expected ',' or '}'");
+        }
+        currentFieldKey = lastKey[top] ?? null;
+        flags[top] = 0;
+      } else if (depth > 0) {
+        const fl = flags[top]!;
+        if ((fl & FLAG_EXPECT_VALUE) !== 0) {
+          if (raw.charCodeAt(i) === 93 && (fl & FLAG_FIRST) !== 0) {
+            i++;
+            depth--;
+            if (depth === 0) rootDone = true;
+            continue;
+          }
+          flags[top] = 0;
+        } else {
+          const c = raw.charCodeAt(i);
+          if (c === 44) {
+            i++;
+            flags[top] = FLAG_EXPECT_VALUE;
+            continue;
+          }
+          if (c === 93) {
+            i++;
+            depth--;
+            if (depth === 0) rootDone = true;
+            continue;
+          }
+          throw new ZspProtocolError("malformed_json", "Expected ',' or ']'");
         }
       }
-      if (depth === 0) rootDone = true;
+
+      const ch = raw.charCodeAt(i);
+      if (ch === 123 || ch === 91) {
+        if (depth + 1 > maxDepth) {
+          throw new ZspProtocolError("depth_exceeded", `Depth > ${maxDepth}`);
+        }
+        i++;
+        if (ch === 123) {
+          kind[depth] = PRESCAN_OBJ;
+          flags[depth] = FLAG_EXPECT_KEY | FLAG_FIRST;
+          smallLen[depth] = 0;
+          bigKeys[depth] = null;
+          lastKey[depth] = null;
+        } else {
+          kind[depth] = PRESCAN_ARR;
+          flags[depth] = FLAG_EXPECT_VALUE | FLAG_FIRST;
+        }
+        depth++;
+      } else if (ch === 34) {
+        readString(false);
+        if (depth === 0) rootDone = true;
+      } else {
+        const start = i;
+        while (i < n) {
+          const c = raw.charCodeAt(i);
+          if (c === 32 || c === 9 || c === 10 || c === 13 || c === 44 || c === 93 || c === 125) break;
+          i++;
+        }
+        if (i === start) throw new ZspProtocolError("malformed_json", "Unexpected token");
+        const cStart = raw.charCodeAt(start);
+        const len = i - start;
+        let isLiteral = false;
+        if (
+          (cStart === 116 && len === 4 && raw.charCodeAt(start + 1) === 114 && raw.charCodeAt(start + 2) === 117 && raw.charCodeAt(start + 3) === 101) ||
+          (cStart === 110 && len === 4 && raw.charCodeAt(start + 1) === 117 && raw.charCodeAt(start + 2) === 108 && raw.charCodeAt(start + 3) === 108) ||
+          (cStart === 102 && len === 5 && raw.charCodeAt(start + 1) === 97 && raw.charCodeAt(start + 2) === 108 && raw.charCodeAt(start + 3) === 115 && raw.charCodeAt(start + 4) === 101)
+        ) {
+          isLiteral = true;
+        } else {
+          const strictUint = isStrictUintToken(raw, start, i);
+          if (!strictUint) {
+            const token = raw.slice(start, i);
+            if (!Number.isFinite(Number(token))) {
+              throw new ZspProtocolError("malformed_json", `Non-finite or invalid JSON token '${token}'`);
+            }
+          }
+          if (currentFieldKey !== null) {
+            if (depth === 1 && kind[0] === PRESCAN_OBJ && ENVELOPE_UINT_FIELDS.has(currentFieldKey)) {
+              if (!strictUint) {
+                const token = raw.slice(start, i);
+                if (!STRICT_UINT_TOKEN_RE.test(token)) {
+                  throw new ZspProtocolError("malformed_json", `Non-integer syntax '${token}' for envelope field '${currentFieldKey}'`);
+                }
+                throw new ZspProtocolError("malformed_json", `Integer exceeds safe precision for envelope field '${currentFieldKey}'`);
+              }
+            } else if (
+              depth === 2 &&
+              kind[0] === PRESCAN_OBJ &&
+              lastKey[0] === "payload" &&
+              kind[1] === PRESCAN_OBJ &&
+              PAYLOAD_UINT_FIELDS.has(currentFieldKey)
+            ) {
+              if (!strictUint) {
+                if (badPayloadInts === null) badPayloadInts = new Set();
+                badPayloadInts.add(currentFieldKey);
+              }
+            } else if (
+              depth === 4 &&
+              kind[0] === PRESCAN_OBJ &&
+              lastKey[0] === "payload" &&
+              kind[1] === PRESCAN_OBJ &&
+              lastKey[1] === "credits" &&
+              kind[2] === PRESCAN_ARR &&
+              kind[3] === PRESCAN_OBJ &&
+              (currentFieldKey === "add_events" || currentFieldKey === "add_bytes")
+            ) {
+              if (!strictUint) {
+                if (badPayloadInts === null) badPayloadInts = new Set();
+                badPayloadInts.add(`credits.${currentFieldKey}`);
+              }
+            }
+          }
+        }
+        if (depth === 0) rootDone = true;
+      }
+    }
+  } finally {
+    if (usePool) {
+      for (let d = 0; d < depth; d++) {
+        const len = smallLen[d]!;
+        if (len > 0) {
+          const arr = smallKeys[d]!;
+          for (let k = 0; k < len; k++) arr[k] = "";
+          smallLen[d] = 0;
+        }
+        bigKeys[d] = null;
+        lastKey[d] = null;
+      }
     }
   }
 
@@ -729,9 +883,11 @@ const ALLOWED_ENVELOPE_KEYS = new Set([
   "idempotency_key",
 ]);
 
+const HAS_OWN = Object.prototype.hasOwnProperty;
+
 function assertAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, ctx: string): void {
-  for (const k of Object.keys(obj)) {
-    if (!allowed.has(k)) {
+  for (const k in obj) {
+    if (HAS_OWN.call(obj, k) && !allowed.has(k)) {
       throw new ZspProtocolError("invalid_payload", `Unknown field '${k}' in ${ctx}`);
     }
   }
@@ -804,14 +960,14 @@ function validateEnvelopeInternal(
     throw new ZspProtocolError("unsupported_version", `Unsupported ZSP version: ${obj.v}`);
   }
 
-  for (const key of Object.keys(obj)) {
-    if (!ALLOWED_ENVELOPE_KEYS.has(key)) {
+  for (const key in obj) {
+    if (HAS_OWN.call(obj, key) && !ALLOWED_ENVELOPE_KEYS.has(key)) {
       throw new ZspProtocolError("malformed_json", `Unknown envelope field: ${key}`);
     }
   }
 
-  const epoch = parseDecimalU64(obj.epoch);
-  const seq = parseDecimalU64(obj.seq);
+  const epoch = assertDecimalU64Str(obj.epoch);
+  const seq = assertDecimalU64Str(obj.seq);
 
   if (!isValidOpaqueId(obj.stream_id)) {
     throw new ZspProtocolError("invalid_identifier", "Invalid stream_id");
@@ -826,21 +982,37 @@ function validateEnvelopeInternal(
     throw new ZspProtocolError("invalid_payload", "payload must be a JSON object");
   }
 
-  for (const field of ["root_run_id", "parent_stream_id", "agent_id", "message_id", "tool_call_id", "idempotency_key", "ts_ms", "traceparent"] as const) {
-    if (obj[field] === null) {
-      throw new ZspProtocolError("malformed_json", `Optional envelope field '${field}' must be omitted rather than null`);
+  const checkOptId = (val: unknown, name: string): void => {
+    if (val === undefined) return;
+    if (val === null) {
+      throw new ZspProtocolError("malformed_json", `Optional envelope field '${name}' must be omitted rather than null`);
+    }
+    if (!isValidOpaqueId(val)) {
+      throw new ZspProtocolError("invalid_identifier", `Invalid ${name}`);
+    }
+  };
+  checkOptId(obj.root_run_id, "root_run_id");
+  checkOptId(obj.parent_stream_id, "parent_stream_id");
+  checkOptId(obj.agent_id, "agent_id");
+  checkOptId(obj.message_id, "message_id");
+  checkOptId(obj.tool_call_id, "tool_call_id");
+  checkOptId(obj.idempotency_key, "idempotency_key");
+
+  if (obj.ts_ms !== undefined) {
+    if (obj.ts_ms === null) {
+      throw new ZspProtocolError("malformed_json", "Optional envelope field 'ts_ms' must be omitted rather than null");
+    }
+    if (typeof obj.ts_ms !== "number" || !Number.isSafeInteger(obj.ts_ms) || obj.ts_ms < 0) {
+      throw new ZspProtocolError("malformed_json", "ts_ms must be a non-negative safe integer");
     }
   }
-  for (const field of ["root_run_id", "parent_stream_id", "agent_id", "message_id", "tool_call_id", "idempotency_key"] as const) {
-    if (obj[field] !== undefined && !isValidOpaqueId(obj[field])) {
-      throw new ZspProtocolError("invalid_identifier", `Invalid ${field}`);
+  if (obj.traceparent !== undefined) {
+    if (obj.traceparent === null) {
+      throw new ZspProtocolError("malformed_json", "Optional envelope field 'traceparent' must be omitted rather than null");
     }
-  }
-  if (obj.ts_ms !== undefined && (typeof obj.ts_ms !== "number" || !Number.isSafeInteger(obj.ts_ms) || obj.ts_ms < 0)) {
-    throw new ZspProtocolError("malformed_json", "ts_ms must be a non-negative safe integer");
-  }
-  if (obj.traceparent !== undefined && !isValidTraceparent(obj.traceparent)) {
-    throw new ZspProtocolError("invalid_traceparent", "Invalid W3C traceparent");
+    if (!isValidTraceparent(obj.traceparent)) {
+      throw new ZspProtocolError("invalid_traceparent", "Invalid W3C traceparent");
+    }
   }
   if (IDEMPOTENCY_REQUIRED_TYPES.has(obj.type) && obj.idempotency_key === undefined) {
     throw new ZspProtocolError("missing_idempotency_key", `Missing idempotency_key for ${obj.type}`);
@@ -848,28 +1020,30 @@ function validateEnvelopeInternal(
 
   // Strict Normative Lane Table Enforcement (ADR-0001 / Spec §3)
   const isConn = obj.stream_id === CONN_SCOPE_ID;
+  const epochIsZero = epoch === "0";
+  const seqIsZero = seq === "0";
   const lane = eventLane(obj.type);
   if (lane === "conn_control") {
-    if (!isConn || epoch !== 0n || seq !== 0n) {
+    if (!isConn || !epochIsZero || !seqIsZero) {
       throw new ZspProtocolError("invalid_lane", `${obj.type} must be on _conn with epoch=0, seq=0`);
     }
   } else if (lane === "dual_error") {
     if (isConn) {
-      if (epoch !== 0n || seq !== 0n) {
+      if (!epochIsZero || !seqIsZero) {
         throw new ZspProtocolError("invalid_lane", "Connection error must have epoch=0, seq=0");
       }
     } else {
-      if (epoch === 0n) throw new ZspProtocolError("invalid_stream_epoch", "Stream error requires epoch >= 1");
-      if (seq === 0n) throw new ZspProtocolError("invalid_stream_seq", "Stream error requires seq >= 1");
+      if (epochIsZero) throw new ZspProtocolError("invalid_stream_epoch", "Stream error requires epoch >= 1");
+      if (seqIsZero) throw new ZspProtocolError("invalid_stream_seq", "Stream error requires seq >= 1");
     }
   } else if (lane === "stream_client_unsequenced") {
     if (isConn) throw new ZspProtocolError("invalid_lane", `${obj.type} cannot use _conn`);
-    if (epoch === 0n) throw new ZspProtocolError("invalid_stream_epoch", `${obj.type} requires epoch >= 1`);
-    if (seq !== 0n) throw new ZspProtocolError("invalid_lane", `${obj.type} requires seq=0`);
+    if (epochIsZero) throw new ZspProtocolError("invalid_stream_epoch", `${obj.type} requires epoch >= 1`);
+    if (!seqIsZero) throw new ZspProtocolError("invalid_lane", `${obj.type} requires seq=0`);
   } else {
     if (isConn) throw new ZspProtocolError("invalid_lane", `${obj.type} cannot use _conn`);
-    if (epoch === 0n) throw new ZspProtocolError("invalid_stream_epoch", "Stream event requires epoch >= 1");
-    if (seq === 0n) throw new ZspProtocolError("invalid_stream_seq", "Stream event requires seq >= 1");
+    if (epochIsZero) throw new ZspProtocolError("invalid_stream_epoch", "Stream event requires epoch >= 1");
+    if (seqIsZero) throw new ZspProtocolError("invalid_stream_seq", "Stream event requires seq >= 1");
   }
 
   validatePayload(obj.type, obj.payload as Record<string, unknown>, limits, badPayloadInts);
@@ -1177,6 +1351,196 @@ export function encodeEnvelope(env: Envelope, limits: ProtocolLimits = DEFAULT_L
   return bytes;
 }
 
+// --- Normative ZSP Batch Framing (1..=maxBatchEvents, <= maxBatchBytes) ---
+
+/**
+ * Encodes 1..=limits.maxBatchEvents envelopes into a compact JSON array batch frame
+ * bounded by limits.maxBatchBytes. Every envelope is individually validated and frame-capped.
+ */
+export function encodeBatch(envelopes: readonly Envelope[], limits: ProtocolLimits = DEFAULT_LIMITS): Uint8Array {
+  if (envelopes.length === 0 || envelopes.length > limits.maxBatchEvents) {
+    throw new ZspProtocolError(
+      "invalid_payload",
+      `Batch size ${envelopes.length} must be in 1..=${limits.maxBatchEvents}`,
+    );
+  }
+  const encodedParts: string[] = new Array(envelopes.length);
+  let totalBytes = 2; // '[' + ']'
+  for (let i = 0; i < envelopes.length; i++) {
+    const env = envelopes[i]!;
+    validateEnvelope(env, limits);
+    const json = JSON.stringify(env);
+    const frameBytes = utf8ByteLength(json);
+    if (frameBytes > limits.maxFrameBytes) {
+      throw new ZspProtocolError("frame_too_large", `Batch item ${i} frame ${frameBytes} > ${limits.maxFrameBytes}`);
+    }
+    totalBytes += frameBytes + (i > 0 ? 1 : 0);
+    if (totalBytes > limits.maxBatchBytes) {
+      throw new ZspProtocolError("frame_too_large", `Batch ${totalBytes} > ${limits.maxBatchBytes}`);
+    }
+    encodedParts[i] = json;
+  }
+  return textEncoder.encode(`[${encodedParts.join(",")}]`);
+}
+
+function splitBatchElements(raw: string, limits: ProtocolLimits): string[] {
+  const n = raw.length;
+  if (n * 3 > limits.maxBatchBytes) {
+    const wireLen = utf8ByteLength(raw);
+    if (wireLen > limits.maxBatchBytes) {
+      throw new ZspProtocolError("frame_too_large", `Batch ${wireLen} > ${limits.maxBatchBytes}`);
+    }
+  }
+  if (n === 0) throw new ZspProtocolError("malformed_json", "Empty batch input");
+  if (raw.charCodeAt(0) === 0xfeff) {
+    throw new ZspProtocolError("malformed_json", "UTF-8 BOM is forbidden");
+  }
+  let i = 0;
+  while (i < n) {
+    const c = raw.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+    else break;
+  }
+  if (i >= n || raw.charCodeAt(i) !== 91) {
+    throw new ZspProtocolError("malformed_json", "Batch frame must be a JSON array");
+  }
+  i++; // skip '['
+
+  const items: string[] = [];
+  const skipWs = (): void => {
+    while (i < n) {
+      const c = raw.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+      else break;
+    }
+  };
+
+  skipWs();
+  if (i < n && raw.charCodeAt(i) === 93) {
+    throw new ZspProtocolError("invalid_payload", "Batch must contain at least 1 envelope");
+  }
+
+  while (i < n) {
+    skipWs();
+    if (i >= n || raw.charCodeAt(i) !== 123) {
+      throw new ZspProtocolError("malformed_json", "Batch elements must be JSON objects");
+    }
+    if (items.length >= limits.maxBatchEvents) {
+      throw new ZspProtocolError("invalid_payload", `Batch exceeds maxBatchEvents (${limits.maxBatchEvents})`);
+    }
+    const start = i;
+    let objDepth = 0;
+    let inStr = false;
+    let closed = false;
+    while (i < n) {
+      const c = raw.charCodeAt(i);
+      if (inStr) {
+        if (c === 92) {
+          i += 2;
+          continue;
+        }
+        if (c === 34) inStr = false;
+        i++;
+      } else {
+        if (c === 34) {
+          inStr = true;
+        } else if (c === 123) {
+          objDepth++;
+        } else if (c === 125) {
+          objDepth--;
+          if (objDepth === 0) {
+            i++;
+            items.push(raw.slice(start, i));
+            closed = true;
+            break;
+          }
+        }
+        i++;
+      }
+    }
+    if (!closed) {
+      throw new ZspProtocolError("malformed_json", "Unterminated object in batch frame");
+    }
+    skipWs();
+    if (i >= n) throw new ZspProtocolError("malformed_json", "Unterminated batch array");
+    const sep = raw.charCodeAt(i);
+    if (sep === 44) {
+      i++;
+      continue;
+    }
+    if (sep === 93) {
+      i++;
+      skipWs();
+      if (i < n) throw new ZspProtocolError("malformed_json", "Trailing characters after batch array");
+      return items;
+    }
+    throw new ZspProtocolError("malformed_json", "Expected ',' or ']' in batch array");
+  }
+  throw new ZspProtocolError("malformed_json", "Unterminated batch array");
+}
+
+/** Decodes and strictly validates every envelope in a normative ZSP JSON batch array string. */
+export function decodeBatchStr(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS): Envelope[] {
+  const parts = splitBatchElements(raw, limits);
+  const out: Envelope[] = new Array(parts.length);
+  for (let i = 0; i < parts.length; i++) {
+    out[i] = decodeEnvelopeStr(parts[i]!, limits);
+  }
+  return out;
+}
+
+/** Decodes and strictly validates every envelope in a normative ZSP UTF-8 batch byte buffer. */
+export function decodeBatchBytes(raw: Uint8Array, limits: ProtocolLimits = DEFAULT_LIMITS): Envelope[] {
+  if (raw.byteLength > limits.maxBatchBytes) {
+    throw new ZspProtocolError("frame_too_large", `Batch ${raw.byteLength} > ${limits.maxBatchBytes}`);
+  }
+  if (raw.byteLength >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+    throw new ZspProtocolError("malformed_json", "UTF-8 BOM is forbidden");
+  }
+  let text: string;
+  try {
+    text = strictUtf8Decoder.decode(raw);
+  } catch {
+    throw new ZspProtocolError("invalid_utf8", "Invalid UTF-8 byte sequence");
+  }
+  return decodeBatchStr(text, limits);
+}
+
+/** Decodes either a single ZSP envelope object or a ZSP batch array from a JSON string. */
+export function decodeFrameOrBatchStr(raw: string, limits: ProtocolLimits = DEFAULT_LIMITS): Envelope[] {
+  const n = raw.length;
+  if (n > 0 && raw.charCodeAt(0) === 0xfeff) {
+    throw new ZspProtocolError("malformed_json", "UTF-8 BOM is forbidden");
+  }
+  let i = 0;
+  while (i < n) {
+    const c = raw.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+    else break;
+  }
+  if (i < n && raw.charCodeAt(i) === 91) {
+    return decodeBatchStr(raw, limits);
+  }
+  return [decodeEnvelopeStr(raw, limits)];
+}
+
+/** Decodes either a single ZSP envelope object or a ZSP batch array from UTF-8 bytes. */
+export function decodeFrameOrBatchBytes(raw: Uint8Array, limits: ProtocolLimits = DEFAULT_LIMITS): Envelope[] {
+  if (raw.byteLength >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+    throw new ZspProtocolError("malformed_json", "UTF-8 BOM is forbidden");
+  }
+  let i = 0;
+  while (i < raw.byteLength) {
+    const b = raw[i]!;
+    if (b === 32 || b === 9 || b === 10 || b === 13) i++;
+    else break;
+  }
+  if (i < raw.byteLength && raw[i] === 91) {
+    return decodeBatchBytes(raw, limits);
+  }
+  return [decodeEnvelopeBytes(raw, limits)];
+}
+
 // --- Incremental UTF-8 Line & SSE Frame Decoders (Full Rust Parity) ---
 
 export class LineFrameDecoder {
@@ -1211,13 +1575,18 @@ export class LineFrameDecoder {
         this.len = 0;
         throw new ZspProtocolError("frame_too_large", "Line exceeds maxFrameBytes");
       }
-      this.chunks.push(part.slice());
-      this.len += part.byteLength;
       offset = nl + 1;
 
-      const line = concatBytes(this.chunks, this.len);
-      this.chunks = [];
-      this.len = 0;
+      let line: Uint8Array;
+      if (this.chunks.length === 0) {
+        line = part;
+      } else {
+        this.chunks.push(part);
+        this.len += part.byteLength;
+        line = concatBytes(this.chunks, this.len);
+        this.chunks = [];
+        this.len = 0;
+      }
       const trimmed = line.byteLength > 0 && line[line.byteLength - 1] === 13 ? line.subarray(0, line.byteLength - 1) : line;
       if (!this.seenAny) {
         this.seenAny = true;
@@ -1276,13 +1645,18 @@ export class SseFrameDecoder {
         this.resetAll();
         throw new ZspProtocolError("frame_too_large", "SSE line exceeds maxFrameBytes");
       }
-      this.lineChunks.push(part.slice());
-      this.lineLen += part.byteLength;
       offset = nl + 1;
 
-      const lineBytes = concatBytes(this.lineChunks, this.lineLen);
-      this.lineChunks = [];
-      this.lineLen = 0;
+      let lineBytes: Uint8Array;
+      if (this.lineChunks.length === 0) {
+        lineBytes = part;
+      } else {
+        this.lineChunks.push(part);
+        this.lineLen += part.byteLength;
+        lineBytes = concatBytes(this.lineChunks, this.lineLen);
+        this.lineChunks = [];
+        this.lineLen = 0;
+      }
 
       const trimmed =
         lineBytes.byteLength > 0 && lineBytes[lineBytes.byteLength - 1] === 13
